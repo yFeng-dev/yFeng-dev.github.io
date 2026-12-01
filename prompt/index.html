@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f8f5">
+  <title>vLLM × 昇腾：一条 Prompt 的推理之旅</title>
+  <meta name="description" content="沿调用栈理解 vLLM 与昇腾的基础推理流程：服务冷启动、调度、模型执行、KV 缓存、采样与输出。">
+  <link rel="stylesheet" href="../assets/style.css">
+  
+  
+<script defer src="../assets/content.js"></script><script defer src="../assets/app.js"></script><script defer src="../assets/boot-core.js"></script><script defer src="../assets/boot-npu.js"></script><script defer src="../assets/npu-step.js"></script><script defer src="../assets/basic-sources.js"></script><script defer src="../assets/guide.js"></script></head>
+<body data-page="basic">
+<div id="copy-status" class="visually-hidden" role="status" aria-live="polite"></div>
+<header><div class="navwrap"><a class="brand" href="../"><span class="brandicon">◈</span>推理图谱</a><span class="brand-en">Inference Atlas</span><nav aria-label="主导航"><a href="../" >主页</a><a href="../prompt/" aria-current="page">基础流程</a><a href="../features/" >特性</a></nav><a class="gitlink" href="https://github.com/yFeng-dev/yFeng-dev.github.io" aria-label="在 GitHub 查看本站源码">GitHub ↗</a></div></header>
+<main id="top">
+<section class="hero wrap"><div class="intro"><div class="eyebrow"><i></i>vLLM <b>/</b> vLLM Ascend</div>
+<h1><em>vLLM</em> × 昇腾<br>一条 Prompt 的推理之旅<span class="period">.</span></h1>
+<p>在一张昇腾卡上执行 <code>vllm serve</code>，谁来加载权重，谁决定下一轮算哪些 token，客户端又在什么时候看到第一个字？从一条命令读到一条响应。</p>
+<div class="herofoot"><a class="primary" href="#topology"><span data-icon="layers"></span>先看服务里有哪些进程</a><a class="snapshot" href="#boot-1">直接读冷启动源码</a></div></div>
+<figure class="machine"><figcaption><span class="fighead"><i></i>推理引擎剖面</span><span class="mono">NPU / V1</span></figcaption><svg id="chip" viewBox="0 0 520 255" role="img" aria-label="昇腾推理示意图。分词后的输入交给 NPU 运算，计算过程读写 KV 缓存。"></svg><div class="machinefoot"><span><i class="coral"></i>计算单元</span><span><i class="mint"></i>KV 缓存</span><span><i class="line"></i>数据路径</span></div></figure></section>
+<section id="topology" class="workspace"><div class="wrap"><div class="sectiontop"><div><div class="kicker">PROCESS TOPOLOGY</div><h2>这条命令会拉起什么？</h2></div><div class="seg" role="group" aria-label="切换进程拓扑"><button data-topo="one" aria-pressed="true">单卡</button><button data-topo="two" aria-pressed="false">双卡 TP</button></div></div>
+<p class="topology-intro">API Server 接 HTTP 请求，EngineCore 调度请求，Worker 执行模型。下图标出进程边界与卡的位置，切换部署方式可对照查看。</p>
+<div class="topocard"><div class="topo-command"><div class="cmdlabel" id="command-label"></div><pre id="launch-command"></pre></div><div id="process-map" class="processmap" aria-live="polite"></div><p id="topo-caption"></p><div id="topo-source"></div></div>
+<details class="practical"><summary>运行前的环境，以及如何确认首次推理成功</summary><div class="practical-body">
+<p>在已配置好的 Atlas A2 环境中，先确认当前进程能看到昇腾卡。<a href="https://docs.vllm.ai/projects/ascend/en/latest/getting_started/quick_start.html">环境准备</a></p>
+<pre>npu-smi info</pre>
+<p>启动后，在另一个终端查询服务暴露的模型 ID。</p>
+<pre>curl --fail http://127.0.0.1:8000/v1/models</pre>
+<p>发一条流式请求，观察第一个非空文本增量和结束事件。</p>
+<pre>curl -N --fail http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"天空为什么是蓝色的？"}],"temperature":0,"max_tokens":64,"stream":true,"chat_template_kwargs":{"enable_thinking":false}}'</pre>
+</div></details></div></section>
+<section id="guide" class="wrap lower"><div class="sectiontop"><div><div class="kicker">SOURCE WALKTHROUGH</div><h2>沿着调用栈读源码</h2></div></div>
+<div class="chaptertabs" role="group" aria-label="源码导读章节"><button data-chapter="boot" aria-pressed="true">服务冷启动</button><button data-chapter="runtime" aria-pressed="false">一次请求的执行</button></div>
+<p id="chapter-intro" class="sectiondesc"></p><nav id="chapter-route" class="chapter-route" aria-label="本章主线"></nav>
+<div class="reading-layout"><aside><details id="chapter-outline" open><summary>本章目录</summary><ol id="chapter-toc"></ol></details>
+<details class="term-guide"><summary>术语速查</summary><dl>
+<dt>进程与对象</dt><dd>进程有独立的执行环境。AsyncLLM、Scheduler、Worker 都是 Python 对象，具体住在哪个进程由部署方式决定。</dd>
+<dt>token 与 tokenizer</dt><dd>token 是模型处理的词元，用整数 ID 表示。tokenizer 将文本编码成 ID，也支持将 ID 解码为文本。</dd>
+<dt>Prefill / Decode</dt><dd>Prefill 计算输入上下文。Decode 用已有上下文和新 token 逐轮继续生成。输出处理器另负责把生成的 ID 转成文字。</dd>
+<dt>KV 缓存</dt><dd>保存注意力层已算出的 Key、Value 张量，后续 token 的计算会读取这些历史信息。</dd>
+<dt>TP / PP / DP</dt><dd>TP 把一份模型的张量计算拆到多卡。PP 按模型层拆成流水线。DP 用多份模型副本分担请求。</dd>
+<dt>rank / uni / mp</dt><dd>rank 标识参与并行执行的成员。uni 在 Core 进程内调用 Worker。mp 通过消息队列调用独立 Worker 进程。</dd>
+<dt>IPC / SSE</dt><dd>IPC 用于进程间通信。SSE 用于把 HTTP 响应作为事件流逐段送回客户端。</dd>
+</dl></details></aside><div id="chapter-text"></div></div></section>
+
+</main><footer><div class="wrap"><a class="brand" href="../">推理图谱</a><span>yFeng-dev · vLLM × Ascend</span></div></footer>
+</body></html>

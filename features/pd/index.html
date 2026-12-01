@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f8f5">
+  <title>PD 分离 · Mooncake Connector V2 | 推理图谱</title>
+  <meta name="description" content="沿源码理解昇腾上的 PD 分离与 MooncakeConnectorV2：KV 传输、心跳租约、完成通知与 uni / multi 差异。">
+  <link rel="stylesheet" href="../../assets/style.css">
+  
+  
+<script defer src="../../assets/content.js"></script><script defer src="../../assets/app.js"></script><script defer src="../../assets/pd-boot.js"></script><script defer src="../../assets/pd-sources.js"></script><script defer src="../../assets/guide.js"></script></head>
+<body data-page="pd">
+<div id="copy-status" class="visually-hidden" role="status" aria-live="polite"></div>
+<header><div class="navwrap"><a class="brand" href="../../"><span class="brandicon">◈</span>推理图谱</a><span class="brand-en">Inference Atlas</span><nav aria-label="主导航"><a href="../../" >主页</a><a href="../../prompt/" >基础流程</a><a href="../../features/" aria-current="page">特性</a></nav><a class="gitlink" href="https://github.com/yFeng-dev/yFeng-dev.github.io" aria-label="在 GitHub 查看本站源码">GitHub ↗</a></div></header>
+<main id="top">
+<section class="feature-hero wrap"><div class="breadcrumb"><a href="../../">主页</a><span>/</span><a href="../">特性</a><span>/</span>PD 分离</div><div class="kicker">FEATURE 01 · DISAGGREGATED INFERENCE</div><h1>PD 分离<span>让预填充与解码各司其职。</span></h1><p>沿着 Mooncake Connector V2 的默认 pull 路径，看 P 如何保留 KV，D 如何拉取，以及两端如何确认完成、释放缓存。</p><div class="hero-tags"><span>MooncakeConnectorV2</span><span>Ascend NPU</span><span>源码导读</span></div></section>
+<section id="topology" class="workspace"><div class="wrap"><div class="sectiontop"><div><div class="kicker">PROCESS TOPOLOGY</div><h2>先看 P、D 与代理怎样连接</h2></div></div>
+<p class="topology-intro">P、D 各有自己的 API Server、EngineCore 和 Worker。代理交接请求与元数据，连接器在两端之间传输 KV。</p>
+<div class="topocard"><div class="topo-command"><div class="cmdlabel" id="command-label"></div><pre id="launch-command"></pre></div><div id="process-map" class="processmap" aria-live="polite"></div><p id="topo-caption"></p><div id="topo-source"></div></div>
+</div></section>
+<section id="guide" class="wrap lower"><div class="sectiontop"><div><div class="kicker">SOURCE WALKTHROUGH</div><h2>从启动两端，到完成 KV 交接</h2></div></div>
+
+<p id="chapter-intro" class="sectiondesc"></p><nav id="chapter-route" class="chapter-route" aria-label="本章主线"></nav>
+<div class="reading-layout"><aside><details id="chapter-outline" open><summary>本章目录</summary><ol id="chapter-toc"></ol></details>
+<details class="term-guide"><summary>术语速查</summary><dl>
+<dt>进程与对象</dt><dd>进程有独立的执行环境。AsyncLLM、Scheduler、Worker 都是 Python 对象，具体住在哪个进程由部署方式决定。</dd>
+<dt>token 与 tokenizer</dt><dd>token 是模型处理的词元，用整数 ID 表示。tokenizer 将文本编码成 ID，也支持将 ID 解码为文本。</dd>
+<dt>Prefill / Decode</dt><dd>Prefill 计算输入上下文。Decode 用已有上下文和新 token 逐轮继续生成。输出处理器另负责把生成的 ID 转成文字。</dd>
+<dt>KV 缓存</dt><dd>保存注意力层已算出的 Key、Value 张量，后续 token 的计算会读取这些历史信息。</dd>
+<dt>TP / PP / DP</dt><dd>TP 把一份模型的张量计算拆到多卡。PP 按模型层拆成流水线。DP 用多份模型副本分担请求。</dd>
+<dt>rank / uni / mp</dt><dd>rank 标识参与并行执行的成员。uni 在 Core 进程内调用 Worker。mp 通过消息队列调用独立 Worker 进程。</dd>
+<dt>IPC / SSE</dt><dd>IPC 用于进程间通信。SSE 用于把 HTTP 响应作为事件流逐段送回客户端。</dd>
+</dl></details></aside><div id="chapter-text"></div></div></section>
+<template id="pd-channels-template"><figure id="pd-channels"><figcaption>Mooncake V2 pull：数据与控制通道</figcaption>
+<svg viewBox="0 0 600 178" role="img" aria-label="代理向 P 发起短请求，取得块位置并把原始请求交给 D。D 主动读取 P 的 KV 数据；D 调度器侧向 P 发送心跳和完成通知。回答经代理送回。">
+<defs><marker id="pd-channel-arrow" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9" fill="none" stroke="context-stroke" stroke-width="1.8"/></marker></defs>
+<g class="wires"><path d="M249 40H114"/><path d="M114 62H249"/><path d="M351 40H486"/><path d="M486 62H351"/><path class="bulk" d="M66 76V111H533V76"/><path class="control" d="M548 76V155H50V76"/></g>
+<g class="devices"><rect x="20" y="27" width="92" height="48" rx="7"/><rect x="252" y="27" width="96" height="48" rx="7"/><rect x="488" y="27" width="92" height="48" rx="7"/></g>
+<g class="devicesText"><text x="66" y="56">P 实例</text><text x="300" y="56">代理</text><text x="534" y="56">D 实例</text></g>
+<g class="wireText"><text x="181" y="31">内部请求</text><text x="181" y="82">块位置</text><text x="420" y="31">原请求 + 块位置</text><text x="420" y="82">输出流</text><text x="300" y="103">KV 数据 · P → D，D 发起 READ</text><text x="300" y="148">控制消息 · D 调度器侧 → P：心跳 / DONE</text></g></svg></figure></template>
+</main><footer><div class="wrap"><a class="brand" href="../../">推理图谱</a><span>yFeng-dev · vLLM × Ascend</span></div></footer>
+</body></html>
