@@ -115,37 +115,19 @@ function scheduleDiagram(step){
   const node=(title,description,ids,kind='',diagram='')=>'<details class="schedule-node '+kind+'"><summary><strong>'+title+'</strong><span>'+description+'</span><small>展开说明与源码</small></summary><div class="schedule-proof">'+diagram+proof(ids)+'</div></details>';
   const arrow=label=>'<div class="schedule-arrow"><span aria-hidden="true">↓</span> '+label+'</div>';
   const stage=(n,title,body)=>'<section class="schedule-phase"><h4><b>'+n+'</b>'+title+'</h4>'+body+'</section>';
-  return '<div class="schedule-diagram" aria-label="每轮调度及 Worker 下发流程">'+
-    '<p class="schedule-reading">沿箭头从上往下读。每个框可展开，对应说明、算例和代码都在框内。</p>'+
-    stage('1','准备本轮候选和预算',node('waiting / running ＋ 共享 token 预算','默认先来先服务；请求槽位、token 预算、KV 空间分别约束本轮计算。',[0,1,2]))+
-    arrow('先推进已有请求')+
-    stage('2','遍历 running',
-      node('取下一条运行请求','可能是 decode，也可能是尚未完成的分块 prefill。',[3])+
-      arrow('有待计算位置，且当前可执行')+
-      node('计算本轮 token 数','已有 token − 已推进位置，再按剩余预算、长度上限等裁剪。',[4,5,6,7],'schedule-calc')+
-      arrow('申请新增位置所需的 KV')+
-      node('KV 足够吗？','足够：加入本轮计划并扣预算。不足：可能抢占、重试或推迟。',[8,9,10])+
-      '<p class="schedule-loop">↶ 继续考察下一条 running 请求，直到遍历结束或预算耗尽。</p>')+
-    arrow('本轮没有发生抢占，且服务未完全暂停')+
-    stage('3','用剩余资源接纳 waiting',
-      node('还有槽位和 token 预算吗？','有：按队列规则取候选；没有：结束普通计算请求的接纳。',[11,12])+
-      arrow('检查候选是否就绪')+
-      node('grammar 等请求条件准备好了吗？','没准备好：跳过当前候选，继续考察后面；准备好：计算待处理量。',[13])+
-      arrow('扣除可复用前缀，按剩余预算决定本轮量')+
-      node('本轮能安排多少 token？','允许分块就截取一段；关闭分块且剩余预算不够时，停止本轮接纳。',[14,15],'schedule-calc')+
-      arrow('申请 KV，再决定是否接纳')+
-      node('分配成功：移入 running，直接加入本轮计划','本轮就参与计算，无需再经过 running 循环。成功后扣预算并考察下一条；分配失败则结束接纳。',[16,17,31])+
-      '<p class="schedule-loop">↶ 接纳一条就扣一份预算；不会先选完请求再平均分配。</p>')+
-    arrow('汇总本轮已选请求及 token 数')+
-    stage('4','生成 SchedulerOutput',
-      node('本轮算例：512 个 token 怎样分给请求','A:1 ＋ B:1 ＋ C:400 ＋ D:110；E 继续等待。展开逐行查看选择过程。',[18],'schedule-example')+
-      node('EngineCore 把计划交给 Executor','计划同时记录每条请求的计算量和整批总量。',[19]))+
+  return '<div class="schedule-diagram" aria-label="从调度计划到昇腾 Worker 的执行主线">'+
+    '<p class="schedule-reading">先看计划包含什么，再沿箭头追踪下发路径。展开方框可查看关键调用代码。</p>'+
+    stage('1','请求与进度 → SchedulerOutput',
+      node('一份本轮计划：A:3、B:1、C:2','调度器给出请求、计算量及批次元数据；这里从已经形成的计划继续往下读。',[0],'schedule-example')+
+      '<p class="schedule-loop"><a href="../mechanisms/scheduling/">这份计划如何形成？查看调度详解</a> · <a href="../mechanisms/scheduling/#rounds">跟随三个轮次演算</a></p>')+
+    arrow('把同一份计划交给执行器')+
+    stage('2','EngineCore → Executor',node('下发 SchedulerOutput','EngineCore 调用 schedule()，随后把返回的计划传给 execute_model()。',[1]))+
     arrow('由执行器选择调用路径')+
-    stage('5','两条路径，汇合到同一个 NPUWorker',
-      '<div class="schedule-paths"><div>'+node('UniProcExecutor','在 Core 进程内调用 driver_worker。',[20,21,22,23])+'</div><div>'+node('MultiprocExecutor','广播计划；各 Worker 子进程调用本地包装器。展开查看单机 TP=2 的 Host / NPU 框图。',[24,25,26,27],'',tpHostDiagram())+'</div></div>'+
+    stage('3','Executor → 昇腾 Worker',
+      '<div class="schedule-paths"><div>'+node('UniProcExecutor','在 Core 进程内调用 driver_worker。',[2,3,4,5])+'</div><div>'+node('MultiprocExecutor','广播计划；各 Worker 子进程调用本地包装器。展开查看单机 TP=2 的 Host / NPU 框图。',[6,7,8,9],'',tpHostDiagram())+'</div></div>'+
       arrow('两条路径均调用包装器的 self.worker.execute_model')+
-      node('NPUWorker → NPUModelRunner','进入 Ascend 的 execute_model，按 vLLM 给出的计划执行。',[28,29,30],'schedule-calc'))+
-    '</div>';
+      node('NPUWorker → NPUModelRunner','进入 Ascend 的 execute_model，按 vLLM 给出的计划执行。',[10,11,12],'schedule-calc'))+
+    '<p class="chapter-end">继续沿本章查看输入准备、模型计算与结果回收；需要了解后续计划如何提前安排，可阅读<a href="../mechanisms/async-scheduling/">异步调度</a>。</p></div>';
 }
 function returnDiagram(step){
   const proof=ids=>ids.map(i=>{const p=step.points[i];return (p.heading?'<h5>'+esc(p.heading)+'</h5>':'')+'<p>'+esc(p.text)+'</p>'+pointExcerpt(step,p);}).join('');

@@ -39,185 +39,37 @@ const npuStep = [
     "owner": "EngineCore / Scheduler",
     "points": [
       {
-        "ref": 22,
-        "start": 76,
-        "end": 85,
-        "heading": "候选从哪里来：waiting 与 running",
-        "text": "普通新请求先进入 waiting，默认 fcfs 策略从队尾加入、队头取出；获准执行后进入 running。running 中既有 decode，也可能有尚未算完的分块 prefill；在这个列表里，不代表本轮一定执行。"
-      },
-      {
-        "ref": 23,
-        "start": 414,
-        "end": 423,
-        "heading": "等待顺序：默认先来先服务，也可按优先级",
-        "text": "配置 priority 策略时，等待请求按 priority 数值从小到大排序，同优先级按到达时间，仍相同再按请求 ID。下文采用默认 FCFS，未开启缓存感知重排等额外策略；不是每轮把所有请求按长度重新排序。"
-      },
-      {
-        "ref": 15,
-        "start": 156,
-        "end": 160,
-        "heading": "每轮先准备共享预算",
-        "text": "max_num_scheduled_tokens 控制每轮调度量；未单独设置时取 max_num_batched_tokens。每轮还会初始化 input_budget = max_num_batched_tokens，给模型输入留出空间。这些是整批预算，不是每个请求各拿一份。"
-      },
-      {
-        "ref": 24,
-        "start": 805,
-        "end": 810,
-        "heading": "第一阶段：先推进 running 中的请求",
-        "text": "按运行列表顺序逐条考察，在预算用完前，检查请求是否有待计算位置、执行时机是否允许。对每条可执行请求，立即算 token 数、申请 KV、扣预算，再看下一条；不是先选完所有请求再平均分配 token。"
-      },
-      {
-        "ref": 13,
-        "start": 837,
-        "end": 841,
-        "heading": "对当前请求：先算还差多少位置",
-        "text": "普通同步生成中，待计算量 = 当前已有的 token 数 − 已计算的 token 数。当前已有包含 prompt 和已生成的输出。源码还计入推测解码候选（num_tokens_with_spec 中的 spec 部分）和异步输出占位（num_output_placeholders）；普通场景没有这些额外项。异步场景的 num_computed_tokens 还包含已调度、尚未回传的进度。"
-      },
-      {
-        "ref": 14,
-        "start": 337,
-        "end": 343,
-        "heading": "同一个差值，为什么 prefill 是多个、decode 通常是 1 个",
-        "text": "假设 prompt 有 1000 个 token 且预算足够：首次是 1000 − 0 = 1000。prefill 算完后采样出 A，已有序列变成 1001，但 A 自身还没经过 forward，所以下一轮是 1001 − 1000 = 1。算完 A 再采样 B，下一轮又是 1002 − 1001 = 1。采样得到 token ID，不等于已经算出了它自身的 KV。"
-      },
-      {
-        "ref": 16,
-        "start": 842,
-        "end": 846,
-        "heading": "裁剪到本轮剩余预算",
-        "text": "实际安排量受待计算量、长 prefill 阈值（启用时）和本轮剩余预算共同限制。普通场景 draft_slots 为 0；推测解码还需预留候选生成槽位。长 prefill 可以只推进一部分，decode 通常推进一个位置；具体数量由差值和剩余预算共同决定。"
-      },
-      {
-        "ref": 19,
-        "start": 850,
-        "end": 855,
-        "heading": "长度上限：不能越过 max_model_len",
-        "text": "正在运行的请求还受序列长度上限约束。这里从 max_model_len 中减去已推进的位置，并为本步采样结果预留空间。多模态 encoder 预算、特殊模型的块对齐等也可能继续调整数量；它不是只做一次 min 就结束。"
-      },
-      {
-        "ref": 20,
-        "start": 912,
-        "end": 920,
-        "heading": "为这批新增位置申请 KV 块",
-        "text": "调度器为本轮新增位置申请 KV 块，成功后才能进入执行计划。空间不足时可能抢占其他请求或推迟执行。block_size 表示缓存块能存多少位置，不等于每轮必须计算多少 token；普通 decode 可以只算 1 个位置。"
-      },
-      {
-        "ref": 25,
-        "start": 928,
-        "end": 936,
-        "heading": "运行请求缺 KV：可能抢占，再尝试推进",
-        "text": "运行请求申请不到新增 KV 块时，调度器可能暂停其他运行请求。FCFS 从 running 尾部挑选；priority 挑优先级数值较大、较晚到达的请求。被抢占请求释放缓存块、重置计算进度并回到等待队列，后续再恢复；这不是取消请求。若本轮发生抢占，下面的普通等待请求接纳阶段会被跳过。"
-      },
-      {
-        "ref": 21,
-        "start": 1013,
-        "end": 1016,
-        "heading": "写入计划，并扣掉整批剩余预算",
-        "text": "只有条件满足、KV 分配成功，才把请求及其本轮 token 数写入计划，并扣减共享预算。循环继续处理下一条 running 请求。预算是逐条消耗的，后面的请求可能只能算一部分，也可能本轮完全轮不到。"
-      },
-      {
-        "ref": 26,
-        "start": 1064,
-        "end": 1067,
-        "heading": "第二阶段：用剩余资源接纳 waiting 请求",
-        "text": "没有发生抢占、服务未完全暂停时，才进入等待队列接纳阶段。默认继续按 FCFS 考察；若开启缓存感知接纳，可在配置窗口内重排。新请求仍要走“检查就绪 → 算 token 数 → 申请 KV → 加入计划”这条链。"
-      },
-      {
-        "ref": 27,
-        "start": 1094,
-        "end": 1106,
-        "heading": "先检查请求槽位，再取等待候选",
-        "text": "普通计算请求必须同时有运行槽位和 token 预算。接纳上限默认跟随 max_num_seqs；也可用 max_num_active_seqs 单独限制。running 请求不会因为本轮没执行就自动腾出接纳槽位。"
-      },
-      {
-        "ref": 28,
-        "start": 1122,
-        "end": 1128,
-        "heading": "没就绪：跳过这一条，继续看后面",
-        "text": "结构化输出 grammar 等条件未满足时，skip_request + continue 会暂存该请求，继续考察后面的候选；本轮结束后再放回相应队列。超过本轮 LoRA 种类限制也可能跳过。因此默认 FCFS 并不意味着一个尚未就绪的请求总会堵住所有后续请求。"
-      },
-      {
-        "ref": 17,
-        "start": 1368,
-        "end": 1372,
-        "heading": "候选就绪后：扣掉可复用的前缀，再算本轮量",
-        "text": "等待队列中的请求先检查本地可复用的前缀 KV，再用当前 token 数减去可用的已计算位置。普通 Full Attention 中，1000 个 prompt token 若有前 768 个位置可复用，剩余待计算量就是 232，再按本轮预算裁剪。特殊模型若需要回放部分缓存位置，会先修正这个计数。"
-      },
-      {
-        "ref": 18,
-        "start": 1401,
-        "end": 1412,
-        "heading": "有些条件会停止接纳，而不是跳到下一条",
-        "text": "允许 chunked prefill 时，长 prompt 可按剩余预算分轮处理。普通文本新请求若关闭分块 prefill，且待计算量超过剩余预算，这里会 break，结束本轮接纳；不会继续往后找更短的请求填空。这和上一处 continue 的行为不同。"
-      },
-      {
-        "ref": 29,
-        "start": 1532,
-        "end": 1539,
-        "heading": "等待请求缺 KV：结束本轮接纳循环",
-        "text": "等待请求计算出本轮量后也要申请 KV 块。这里若分配失败，会 break；它与 running 路径中尝试抢占的处理不同。请求槽位、token 预算和 KV 容量三个条件都满足，候选才真正进入本轮计算。"
-      },
-      {
-        "ref": 30,
-        "start": 1620,
-        "end": 1622,
-        "heading": "接纳成功：移入 running，本轮就参与计算",
-        "text": "从 waiting 移入 running 的同时，请求直接加入本轮调度计划，不会回到前面的 running 循环再调度一次。self.running 保存跨轮次的运行状态；本轮执行哪些请求，由这次生成的 SchedulerOutput 决定。"
-      },
-      {
         "ref": 0,
-        "start": 257,
+        "start": 245,
         "end": 260,
-        "text": "假设预算为 512、最多接纳 4 条运行请求，允许分块 prefill，无前缀命中／额外阈值限制，KV 空间充足。running 已有 A、B 两条 decode；waiting 依次为 C（400 个 prompt token）、D（300 个）、E（20 个）。下表就是最终计划如何逐条形成：",
-        "heading": "手算一轮：选请求和分 token 是同一个循环",
+        "heading": "调度器把请求转换为本轮执行计划",
+        "text": "输入是已提交给 EngineCore 的请求及其当前进度；输出是 SchedulerOutput，其中包含新请求信息、已有请求的增量信息、每条请求本轮的计算位置数和整批总量。下例只展示一份已经形成的计划，随后沿调用链追踪它怎样到达 Worker。",
         "table": {
-          "caption": "同一轮的请求选择与 token 预算",
+          "caption": "一份已形成的计划：总计 6 个计算位置",
           "headers": [
-            "考察顺序",
-            "请求状态",
-            "本轮计算",
-            "剩余预算",
-            "接纳后的 running 数"
+            "请求",
+            "当前阶段",
+            "本轮计算位置数"
           ],
           "rows": [
             [
               "A",
-              "已运行 · decode",
-              "1",
-              "511",
-              "2"
-            ],
-            [
-              "B",
-              "已运行 · decode",
-              "1",
-              "510",
-              "2"
-            ],
-            [
-              "C",
-              "等待 · prefill 400",
-              "400",
-              "110",
+              "prefill",
               "3"
             ],
             [
-              "D",
-              "等待 · prefill 300",
-              "110",
-              "0",
-              "4"
+              "B",
+              "decode",
+              "1"
             ],
             [
-              "E",
-              "等待 · prefill 20",
-              "暂不安排",
-              "0",
-              "4"
+              "C",
+              "prefill",
+              "2"
             ]
           ]
         },
-        "after": "SchedulerOutput 最终记录 A:1、B:1、C:400、D:110，总量 512。D 剩余 190 个 prompt token 留到后续轮次，E 即使更短也不会自动越过 D。这里统计的是输入计算位置，不是输出数量：D 尚未完成 prefill，不会因此输出 110 个新 token。"
+        "after": "num_scheduled_tokens = {A: 3, B: 1, C: 2}，total_num_scheduled_tokens = 6。这里计数的是 forward 的输入位置，不是本轮输出了 6 个新 token；下一节沿用这份计划，说明三个请求怎样组成输入批次。"
       },
       {
         "ref": 1,
@@ -294,13 +146,6 @@ const npuStep = [
         "start": 1012,
         "end": 1012,
         "text": "NPUWorker 把这批 token 的计划和中间张量交给 NPUModelRunner。"
-      },
-      {
-        "ref": 31,
-        "start": 1644,
-        "end": 1646,
-        "heading": "直接写入本轮 token 数，无需等到下一轮",
-        "text": "这里立即设置 num_scheduled_tokens[request_id] 并扣掉本轮预算。例如本轮先安排 running 中的 A、B，再接纳 waiting 中的 C，最终本轮执行 A、B、C。若 C 尚未完成，下一轮才从 running 阶段继续考察它。"
       }
     ],
     "refs": [
@@ -394,142 +239,9 @@ const npuStep = [
         "start": 1214,
         "end": 1214,
         "label": "Worker 进程用收到的参数调用这个方法，两条路径在包装器处汇合"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 837,
-        "end": 841,
-        "label": "先算差值：还有多少位置没算"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/request.py",
-        "start": 337,
-        "end": 343,
-        "label": "同一个差值，为什么 prefill 是多个、decode 通常是 1 个"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 156,
-        "end": 160,
-        "label": "整批预算：所有请求共享"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 842,
-        "end": 846,
-        "label": "裁剪到预算：一个 batch 可以混合 prefill 和 decode"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 1368,
-        "end": 1372,
-        "label": "命中前缀缓存：可复用的位置不用重算"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 1401,
-        "end": 1412,
-        "label": "是否允许把 prompt 拆成多轮"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 850,
-        "end": 855,
-        "label": "长度上限：不能越过 max_model_len"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 912,
-        "end": 920,
-        "label": "KV 空间：有计算预算，还要有地方存"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 1013,
-        "end": 1016,
-        "label": "写入计划，并扣掉整批剩余预算"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/request_queue.py",
-        "start": 76,
-        "end": 85,
-        "label": "候选从哪里来：waiting 与 running"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/request.py",
-        "start": 414,
-        "end": 423,
-        "label": "等待顺序：默认先来先服务，也可按优先级"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 805,
-        "end": 810,
-        "label": "第一阶段：先推进 running 中的请求"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 928,
-        "end": 936,
-        "label": "运行请求缺 KV：可能抢占，再尝试推进"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 1064,
-        "end": 1067,
-        "label": "第二阶段：用剩余资源接纳 waiting 请求"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 1094,
-        "end": 1106,
-        "label": "先检查请求槽位，再取等待候选"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 1122,
-        "end": 1128,
-        "label": "没就绪：跳过这一条，继续看后面"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 1532,
-        "end": 1539,
-        "label": "等待请求缺 KV：结束本轮接纳循环"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 1620,
-        "end": 1622,
-        "label": "接纳成功：移入 running，本轮就参与计算"
-      },
-      {
-        "repo": 0,
-        "file": "vllm/v1/core/sched/scheduler.py",
-        "start": 1644,
-        "end": 1646,
-        "label": "等待请求直接记入本轮计划并扣预算"
       }
     ],
-    "context": "vLLM Scheduler 先选请求、再给当前请求计算 token 数，逐条扣预算；Ascend Worker 执行最终计划。图中的 token 数是 forward 处理的位置数，不是输出数量。主线采用普通同步文本生成。"
+    "context": "这一节只沿执行主线看调度器的输入输出，以及同一份计划怎样交给昇腾 Worker。请求选择、预算分配、分块与抢占规则集中在“调度详解”。"
   },
   {
     "title": "组成 NPU 输入批次",

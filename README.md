@@ -35,3 +35,5 @@
 AFD 基础页源码节选自 [AFD Plugin](https://github.com/vllm-project/afd-plugin/tree/87262baa6760fe70a71761e394a4373207dab913)，提交 `87262baa6760fe70a71761e394a4373207dab913`，Apache-2.0，版权归 AFD plugin 项目贡献者所有。该页采用独立源码基线，示例依赖版本见页首说明。
 
 推理机制两篇深入内容采用静态 HTML 源码节选；样式与三轮演示位于 `assets/mechanisms.css`、`assets/mechanisms.js`。节选基线沿用上述两仓固定提交。更新内容时同步核对源码行号和轮次演算。
+
+内容分工：基础流程的调度章节保留 SchedulerOutput 示例与 Executor / Worker 下发链路；队列顺序、预算裁剪、前缀复用、分块接纳、跳过与退出、抢占及多轮案例统一维护在调度详解。异步占位与在途结果归入异步调度。跨篇通过章节链接衔接，避免重复展开相同规则。
