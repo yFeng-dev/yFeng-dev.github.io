@@ -165,13 +165,39 @@ function returnDiagram(step){
     arrow('AsyncLLM.generate 将请求输出交给聊天服务')+
     '<section class="schedule-stage">'+node('聊天服务 · 返回 HTTP / SSE','响应块序列化为 data 事件；流结束后发送 [DONE]',f.http)+'</section></div>';
 }
+function readingNav(id,index){
+  const route=Object.entries(chapters).flatMap(([chapterId,chapter])=>chapter.steps.map((step,i)=>({href:'#'+chapterId+'-'+(i+1),title:step.title,chapterId,index:i})));
+  const at=route.findIndex(item=>item.chapterId===id&&item.index===index);
+  const previous=route[at-1],next=route[at+1];
+  const link=(item,label,cls)=>'<a class="'+cls+'" href="'+item.href+'"><small>'+label+'</small><strong>'+esc(item.title)+'</strong></a>';
+  return '<nav class="reading-pagination" aria-label="章节前后导航">'+
+    link(previous||{href:isPDPage?'#feature-overview':'#reading-route',title:isPDPage?'流程对照':'阅读路线'},previous?'← 上一节':'← 回到开头','reading-prev')+
+    '<span class="reading-position">'+(at+1)+' / '+route.length+'</span>'+
+    link(next||{href:isPDPage?'#pd-tradeoffs':'../features/',title:isPDPage?'适用条件与代价':'浏览特性目录'},next?'下一节 →':'继续阅读 →','reading-next')+'</nav>';
+}
+function renderReadingContext(){
+  $('source-revisions').innerHTML=repos.map(repo=>'<a href="https://github.com/vllm-project/'+repo.slug+'/tree/'+repo.sha+'" target="_blank" rel="noopener">'+esc(repo.name)+' <code>'+repo.sha.slice(0,8)+'</code></a>').join('');
+  $('source-scope').innerHTML=(isPDPage?
+    '<p><strong>实现范围：</strong>昇腾 NPU、MooncakeConnectorV2 默认 pull，P / D 分别为 producer / consumer。use_layerwise=true 的逐层 push 不在本页主线内。</p><p><strong>配对示例：</strong>普通文本、全注意力；P / D 的 TP 相同，PP=PCP=DCP=1，KV heads 不复制。实际并行布局以各段说明为准。</p>':
+    '<p><strong>主线示例：</strong>Atlas A2、Qwen/Qwen3-0.6B，TP=PP=DP=1，默认 uni。双卡框图另采用 TP=2、PP=DP=1 和 mp。</p><p><strong>请求范围：</strong>普通文本聊天，说明同步计算主线；涉及异步执行和其他分支时，正文会单独注明。</p>')+
+    '<p><strong>对照源码：</strong>代码片段、行号和链接均固定到上方提交。更新版本后的实现与默认配置可能不同；复制按钮取得相对文件路径与起始行号。</p>';
+  if(!isPDPage)return;
+  const notes=[
+    {title:'先确认连接器模式',text:'本页使用默认 pull。use_layerwise=true 会选择 push 实现，因此请求交接与完成通知流程需要重新对照。',step:0,point:5},
+    {title:'增加 KV 传输工作',text:'D 需要发起设备间 READ，把源 KV 写入自己的目标缓存。传输工作会占用通信资源；在当前实现中，接收完成之前请求仍要等待。',step:3,point:4},
+    {title:'P 端需要暂留源块',text:'P 完成预填充后暂时保留待交接的 KV。这段保留会占用可用缓存；完成通知与租约机制负责推进后续释放。',step:2,point:1},
+    {title:'两端需要一致的租约约定',text:'D 接收新请求时会验证远端租约时长，再登记心跳。部署时需要让 P、D 的配置与本页采用的路径一致。',step:2,point:4}
+  ];
+  $('pd-notes').innerHTML=notes.map(note=>'<details class="topic-note"><summary><strong>'+note.title+'</strong><span>'+note.text+'</span><small>展开对应代码</small></summary><div>'+pointExcerpt(pdBoot[note.step],pdBoot[note.step].points[note.point])+'</div></details>').join('');
+}
+
 function nodeArticle(step,id,i){
   const body=step.returnFlow?returnDiagram(step):id==='runtime'&&i===1?scheduleDiagram(step):step.points.map(point=>(point.heading?'<h4>'+esc(point.heading)+'</h4>':'')+'<div class="feature"><p>'+esc(point.text)+'</p>'+pointTable(point.table)+(point.after?'<p>'+esc(point.after)+'</p>':'')+pointExcerpt(step,point)+'</div>').join('');
   const related=id==='boot'&&i===1?'<p class="chapter-end"><a href="#boot-3">继续看 API Server 内部对象</a> · <a href="#boot-6">追踪 NPUWorker 怎样绑定卡</a></p>':
     id==='boot'&&i===4?'<p class="chapter-end"><a href="#runtime-2">收到请求后，谁调用这个 NPUWorker？</a></p>':
     id==='runtime'&&i===1?'<p class="chapter-end"><a href="#boot-2">回看冷启动时 self.worker 的创建位置</a></p>':'';
   return '<article class="deep-node" id="'+id+'-'+(i+1)+'"><div class="node-owner"><span>'+String(i+1).padStart(2,'0')+'</span>'+esc(step.owner)+'</div><h3>'+esc(step.title)+'</h3>'+(step.context?'<p class="step-context">'+esc(step.context)+'</p>':'')+(id==='pd'&&i===0?$('pd-channels-template').innerHTML:'')+(step.inputLayers?apiProcessDiagram(step):'')+body+
-    related+(id==='runtime'&&i===3?traceBox():'')+'</article>';
+    related+(id==='runtime'&&i===3?traceBox():'')+readingNav(id,i)+'</article>';
 }
 let currentChapter, guideObserver;
 function selectChapter(id,resetOutline=true){
@@ -180,8 +206,7 @@ function selectChapter(id,resetOutline=true){
   $('chapter-intro').textContent=chapter.intro;
   $('chapter-route').innerHTML=chapterRoutes[id].map(([n,label])=>'<a href="#'+id+'-'+n+'">'+label+'</a>').join('<span aria-hidden="true">→</span>');
   $('chapter-toc').innerHTML=chapter.steps.map((step,i)=>'<li><a href="#'+id+'-'+(i+1)+'">'+esc(step.title)+'</a></li>').join('');
-  $('chapter-text').innerHTML=chapter.steps.map((step,i)=>nodeArticle(step,id,i)).join('')+
-    '<div class="chapter-end">'+({boot:'<a href="#runtime-1">继续阅读 · 一次请求的执行</a>',runtime:'<a href="../">返回主页</a>',pd:'<a href="../">返回特性目录</a>'}[id])+'</div>';
+  $('chapter-text').innerHTML=chapter.steps.map((step,i)=>nodeArticle(step,id,i)).join('');
   if(resetOutline)$('chapter-outline').open=!matchMedia('(max-width: 760px)').matches;
   if(id==='runtime'){document.querySelectorAll('[data-round]').forEach(btn=>btn.onclick=()=>setRound(Number(btn.dataset.round)));setRound(0);}
   if(guideObserver)guideObserver.disconnect();
@@ -195,7 +220,7 @@ function selectChapter(id,resetOutline=true){
 function restoreNode(){
   if(location.hash==='#boundary'||location.hash==='#worker-dispatch')history.replaceState(null,'','#boot-2');
   const found=location.hash.match(/^#(boot|runtime|pd)-(\d+)$/);
-  if(!found||!chapters[found[1]].steps[Number(found[2])-1])return;
+  if(!found||!chapters[found[1]]?.steps[Number(found[2])-1])return;
   if(currentChapter!==found[1])selectChapter(found[1]);
   $(location.hash.slice(1)).scrollIntoView();
 }
@@ -206,3 +231,5 @@ document.querySelectorAll('[data-chapter]').forEach(b=>b.onclick=()=>{
 });
 window.addEventListener('hashchange',restoreNode);
 setTopology(isPDPage?'pd':'one');selectChapter(isPDPage?'pd':'boot');restoreNode();
+
+renderReadingContext();

@@ -23,3 +23,7 @@
 - [vLLM Ascend](https://github.com/vllm-project/vllm-ascend/tree/94f44dbb923a64313a40710ef523dd1a234ba4cc)，提交 `94f44dbb923a64313a40710ef523dd1a234ba4cc`。
 
 页面中的源码链接固定在对应提交，不随上游主分支移动。
+
+## 阅读组织
+
+基础流程按冷启动、请求执行顺序阅读；每节提供前后导航。特性专题遵循 [专题编写约定](TOPIC_TEMPLATE.md)。页面顶部展示固定源码版本与示例范围。请直接维护本仓库静态文件，不重新运行最初的一次性迁移脚本。
