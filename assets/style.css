@@ -135,3 +135,5 @@ header nav [aria-current="page"]{color:var(--orange)}.brandicon{display:grid;pla
 
 /* Keep neighboring published topics visually separate. */
 .topic-ready + .topic-ready{margin-top:16px}
+
+#pd-channels .pd-sequence-note{margin:8px 8px 4px;font-size:14px;line-height:1.8;color:var(--muted)}
