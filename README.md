@@ -5,7 +5,8 @@
 - `/prompt/`：基础流程，包含服务冷启动与一次请求的执行。
 - `/features/`：特性目录。
 - `/features/pd/`：PD 分离、MooncakeConnectorV2、调度与执行器差异。
-- 池化、AFD 分离目前仅为目录中的待补充专题。
+- `/features/afd/`：AFD 基础，Attention / FFN 职责、层级往返与三个仓库的配合。
+- KV Cache 池化目前为待补充专题。
 
 纯静态 HTML / CSS / JavaScript，无构建依赖。GitHub Pages 从 `main` 根目录发布。
 
@@ -13,7 +14,7 @@
 
 ## 内容维护
 
-共享样式与渲染器位于 `assets/`。基础内容位于 `boot-core.js`、`boot-npu.js`、`npu-step.js`；PD 内容位于 `pd-boot.js`。源码片段分别放在 `basic-sources.js`、`pd-sources.js`。每个代码位置都对应下方固定提交的源文件和行号。
+共享样式与渲染器位于 `assets/`。基础内容位于 `boot-core.js`、`boot-npu.js`、`npu-step.js`；PD 内容位于 `pd-boot.js`。AFD 基础页为 `features/afd/index.html`，源码节选在 `afd-content.js`，交互在 `afd-guide.js`，局部样式在 `afd.css`。源码片段分别放在 `basic-sources.js`、`pd-sources.js`。每个代码位置都对应下方固定提交的源文件和行号。
 
 ## 源码来源
 
@@ -27,3 +28,5 @@
 ## 阅读组织
 
 基础流程按冷启动、请求执行顺序阅读；每节提供前后导航。特性专题遵循 [专题编写约定](TOPIC_TEMPLATE.md)。页面顶部展示固定源码版本与示例范围。请直接维护本仓库静态文件，不重新运行最初的一次性迁移脚本。
+
+AFD 基础页源码节选自 [AFD Plugin](https://github.com/vllm-project/afd-plugin/tree/87262baa6760fe70a71761e394a4373207dab913)，提交 `87262baa6760fe70a71761e394a4373207dab913`，Apache-2.0，版权归 AFD plugin 项目贡献者所有。该页采用独立源码基线，示例依赖版本见页首说明。
