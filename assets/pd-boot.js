@@ -93,7 +93,7 @@ const pdBoot = [
         "ref": 6,
         "start": 252,
         "end": 255,
-        "text": "vLLM 分别以 SCHEDULER 和 WORKER 角色创建连接器。前者管理请求、元数据、心跳与完成通知；后者注册 NPU 内存并执行 KV 传输。这里的角色与 P/D 的 producer/consumer 是不同维度。",
+        "text": "vLLM Scheduler 与 Ascend NPUWorker 分别通过 vLLM 的连接器工厂，以 SCHEDULER 和 WORKER 角色实例化 Ascend 的 Mooncake V2 连接器；连接器内部再创建对应的调度器侧或 Worker 侧对象。调度器侧管理请求、元数据、心跳与完成通知；Worker 侧注册 NPU 内存并执行 KV 传输。P、D 两端各自都有这两种角色；SCHEDULER/WORKER 表示实例内部的职责，producer/consumer 表示 P/D 的 KV 生产与消费角色。",
         "heading": "同一连接器拆成调度器侧与 Worker 侧"
       }
     ],
