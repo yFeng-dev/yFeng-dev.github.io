@@ -4,8 +4,8 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f8f8f5">
   <title>PD 分离 · Mooncake Connector V2 | 推理图谱</title>
-  <meta name="description" content="沿源码理解昇腾上的 PD 分离与 MooncakeConnectorV2：KV 传输、心跳租约、完成通知与 uni / multi 差异。">
-  <link rel="stylesheet" href="../../assets/style.css">
+  <meta name="description" content="沿源码理解昇腾上的 PD 分离与 MooncakeConnectorV2：KV 传输、心跳租约、完成通知、D 侧 RecomputeScheduler 与 uni / multi 差异。">
+  <link rel="stylesheet" href="../../assets/style.css"><link rel="stylesheet" href="../../assets/mechanisms.css">
   
   
 <script defer src="../../assets/content.js"></script><script defer src="../../assets/app.js"></script><script defer src="../../assets/pd-boot.js"></script><script defer src="../../assets/pd-sources.js"></script><script defer src="../../assets/guide.js"></script></head>
@@ -14,7 +14,7 @@
 <header><div class="navwrap"><a class="brand" href="../../"><span class="brandicon">◈</span>推理图谱</a><span class="brand-en">Inference Atlas</span><nav aria-label="主导航"><a href="../../">主页</a><a href="../../mechanisms/">推理机制</a><a href="../../features/" aria-current="page">特性专题</a></nav></div></header>
 <main id="top">
 <section class="feature-hero wrap"><div class="breadcrumb"><a href="../../">主页</a><span>/</span><a href="../">特性</a><span>/</span>PD 分离</div><div class="kicker">FEATURE 01 · DISAGGREGATED INFERENCE</div><h1>PD 分离<span>让预填充与解码各司其职。</span></h1><p>沿着 Mooncake Connector V2 的默认 pull 路径，看 P 如何保留 KV，D 如何拉取，以及两端如何确认完成、释放缓存。</p><div class="hero-tags"><span>MooncakeConnectorV2</span><span>Ascend NPU</span><span>源码导读</span></div></section>
-<aside class="source-context wrap" aria-label="源码版本与阅读范围"><div class="source-context-main"><strong>源码基线</strong><div id="source-revisions"></div><span class="content-date">整理于 2026-12-01</span></div><details><summary>示例范围与阅读约定</summary><div class="source-scope" id="source-scope"></div></details></aside><section class="feature-overview wrap" id="feature-overview"><div class="kicker">WHAT CHANGES</div><h2>PD 分离，改变的是哪一步？</h2><p class="overview-lead">把预填充与解码部署到两个实例，分别配置资源。P 计算输入上下文，D 接续生成；为此，需要把 P 算好的 KV 交给 D。</p><div class="flow-comparison"><figure><figcaption><span>基础流程</span>一个实例完成两阶段</figcaption><div class="compare-boundary"><strong>同一个 vLLM 实例</strong><div class="compare-pipeline"><span>Prefill<br><small>计算 prompt 的 KV</small></span><i aria-hidden="true">→</i><span>Decode<br><small>使用本地 KV 生成</small></span></div></div><p>两阶段使用本实例管理的 KV。</p></figure><figure class="compare-split"><figcaption><span>PD 分离</span>在两个阶段之间增加交接</figcaption><div class="compare-pipeline"><span>P 实例<br><small>Prefill</small></span><div class="compare-transfer"><strong>KV →</strong><small>D 发起 READ</small></div><span>D 实例<br><small>Decode</small></span></div><p>新增：KV 传输，以及保留、完成通知和释放。</p></figure></div><p class="overview-note">两个实例仍各自执行完整模型的相应阶段。这里拆分的是 Prefill / Decode 阶段。</p><nav class="topic-reading-order" aria-label="PD 专题阅读顺序"><a href="#feature-overview">① 看流程区别</a><a href="#topology">② 看两端连接</a><a href="#pd-1">③ 沿调用链读源码</a><a href="#pd-tradeoffs">④ 看适用条件与代价</a></nav><p class="prerequisite">建议先了解：<a href="../../prompt/#runtime-2">调度与 Worker 下发</a>、<a href="../../prompt/#boot-9">KV 缓存初始化</a>。</p></section>
+<aside class="source-context wrap" aria-label="源码版本与阅读范围"><div class="source-context-main"><strong>源码基线</strong><div id="source-revisions"></div><span class="content-date">整理于 2026-12-01</span></div><details><summary>示例范围与阅读约定</summary><div class="source-scope" id="source-scope"></div></details></aside><section class="feature-overview wrap" id="feature-overview"><div class="kicker">WHAT CHANGES</div><h2>PD 分离，改变的是哪一步？</h2><p class="overview-lead">把预填充与解码部署到两个实例，分别配置资源。P 计算输入上下文，D 接续生成；为此，需要把 P 算好的 KV 交给 D。</p><div class="flow-comparison"><figure><figcaption><span>基础流程</span>一个实例完成两阶段</figcaption><div class="compare-boundary"><strong>同一个 vLLM 实例</strong><div class="compare-pipeline"><span>Prefill<br><small>计算 prompt 的 KV</small></span><i aria-hidden="true">→</i><span>Decode<br><small>使用本地 KV 生成</small></span></div></div><p>两阶段使用本实例管理的 KV。</p></figure><figure class="compare-split"><figcaption><span>PD 分离</span>在两个阶段之间增加交接</figcaption><div class="compare-pipeline"><span>P 实例<br><small>Prefill</small></span><div class="compare-transfer"><strong>KV →</strong><small>D 发起 READ</small></div><span>D 实例<br><small>Decode</small></span></div><p>新增：KV 传输，以及保留、完成通知和释放。</p></figure></div><p class="overview-note">两个实例仍各自执行完整模型的相应阶段。这里拆分的是 Prefill / Decode 阶段。</p><nav class="topic-reading-order" aria-label="PD 专题阅读顺序"><a href="#feature-overview">① 看流程区别</a><a href="#topology">② 看两端连接</a><a href="#pd-1">③ 沿调用链读源码</a><a href="#pd-recompute">④ 看 D 侧抢占恢复</a><a href="#pd-tradeoffs">⑤ 看适用条件与代价</a></nav><p class="prerequisite">建议先了解：<a href="../../prompt/#runtime-2">调度与 Worker 下发</a>、<a href="../../prompt/#boot-9">KV 缓存初始化</a>。</p></section>
 <section id="topology" class="workspace"><div class="wrap"><div class="sectiontop"><div><div class="kicker">PROCESS TOPOLOGY</div><h2>先看 P、D 与代理怎样连接</h2></div></div>
 <p class="topology-intro">P、D 各有自己的 API Server、EngineCore 和 Worker。代理交接请求与元数据，连接器在两端之间传输 KV。</p>
 <div class="topocard"><div class="topo-command"><div class="cmdlabel" id="command-label"></div><pre id="launch-command"></pre></div><div id="process-map" class="processmap" aria-live="polite"></div><p id="topo-caption"></p><div id="topo-source"></div></div>
@@ -32,7 +32,95 @@
 <dt>rank / uni / mp</dt><dd>rank 标识参与并行执行的成员。uni 在 Core 进程内调用 Worker。mp 通过消息队列调用独立 Worker 进程。</dd>
 <dt>IPC / SSE</dt><dd>IPC 用于进程间通信。SSE 用于把 HTTP 响应作为事件流逐段送回客户端。</dd>
 </dl></details></aside><div id="chapter-text"></div></div></section>
-<section class="pd-tradeoffs wrap" id="pd-tradeoffs"><div class="kicker">CONDITIONS &amp; COSTS</div><h2>理解实现后，再看使用条件与代价。</h2><p>本页解释默认 pull 路径，不预设拆分后一定更快。收益还取决于请求长度、两端资源配置和实际传输开销。</p><div id="pd-notes"></div><div class="topic-finish"><a href="../">← 返回特性目录</a><a href="../../prompt/#reading-route">回看基础流程 →</a></div></section><template id="pd-channels-template"><figure id="pd-channels"><figcaption>Mooncake V2 pull：数据与控制通道</figcaption>
+<section class="wrap" id="pd-recompute"><div class="mechanism-section pd-recompute-body"><div class="kicker">DECODE PREEMPTION &amp; RECOVERY</div><h2>RecomputeScheduler：D 侧抢占后怎样恢复</h2><p>前面跟随正常的 P → D 交接，这里补充 D 侧运行时缺 KV 的恢复路径。昇腾 <code>RecomputeScheduler</code> 是 PD 分离中 D 节点的专用 Scheduler 类；普通 Scheduler 的本地抢占重算另见<a href="../../mechanisms/scheduling/#recompute">调度详解</a>。</p><p>本节沿用页首固定提交，分析可选的重算扩展。CPU 卸载是否可用取决于连接器组合，代理重试行为以文中指定的示例代理为准；它们不是前面 MooncakeConnectorV2 默认 pull 配置自动具备的全部能力。</p><h3>启用范围与配置</h3><p>本基线的开关默认是 false。仅在 PD 分离的 D 节点（<code>kv_role="kv_consumer"</code>）上追加以下配置片段，原有模型、P/D 连接器和代理配置仍需保留。P 节点会忽略并关闭该开关；非 consumer 且非 producer 的配置，包括 PD 混合模式，会被拒绝。</p><pre class="mechanism-formula"><code>--additional-config '{"scheduler_config":{"recompute_scheduler_enable":true}}'</code></pre><figure class="inline-source"><pre><code><span class="ln">1844</span>enable_balance_scheduling: bool = False
+<span class="ln">1845</span>recompute_scheduler_enable: bool = False
+<span class="ln">1846</span>short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
+<span class="ln">1847</span>batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
+<span class="ln">1848</span>dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/ascend_config.py#L1844-L1848" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/ascend_config.py · L1844–1848</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/ascend_config.py:1844" aria-label="复制源码位置 vllm_ascend/ascend_config.py:1844">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">1430</span># recompute_scheduler_enable: only supported on PD-disaggregated D nodes
+<span class="ln">1431</span>if scheduler_extension_config.recompute_scheduler_enable:
+<span class="ln">1432</span>    kv_transfer_config = vllm_config.kv_transfer_config
+<span class="ln">1433</span>    kv_role = getattr(kv_transfer_config, &quot;kv_role&quot;, None)
+<span class="ln">1434</span>    if kv_role == &quot;kv_producer&quot;:
+<span class="ln">1435</span>        logger.warning(
+<span class="ln">1436</span>            &quot;recompute_scheduler_enable is ignored on PD-disaggregated P nodes &quot;
+<span class="ln">1437</span>            &quot;(kv_role=&#x27;kv_producer&#x27;) and will be deprecated on P nodes in a future release. &quot;
+<span class="ln">1438</span>            &quot;Please remove it from P-node configs and keep it only on PD-disaggregated D nodes &quot;
+<span class="ln">1439</span>            &quot;(kv_role=&#x27;kv_consumer&#x27;).&quot;</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/platform.py#L1430-L1439" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/platform.py · L1430–1439</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/platform.py:1430" aria-label="复制源码位置 vllm_ascend/platform.py:1430">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">1447</span>    additional_scheduler_config[&quot;recompute_scheduler_enable&quot;] = False
+<span class="ln">1448</span>elif kv_transfer_config is None or kv_role != &quot;kv_consumer&quot;:
+<span class="ln">1449</span>    raise ValueError(
+<span class="ln">1450</span>        &quot;recompute_scheduler_enable can only be enabled on PD-disaggregated D nodes &quot;
+<span class="ln">1451</span>        f&quot;(kv_role=&#x27;kv_consumer&#x27;, but got kv_role={kv_role!r}), and is not supported in PD-mixed mode.&quot;
+<span class="ln">1452</span>    )</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/platform.py#L1447-L1452" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/platform.py · L1447–1452</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/platform.py:1447" aria-label="复制源码位置 vllm_ascend/platform.py:1447">复制</button></figcaption></figure><p>初始化按 <code>async_scheduling</code> 选择同步或异步重算类；若同时启用 DyntraLB，平台还会选择组合类。以下只展开普通 RecomputeScheduler 的抢占分支。</p><figure class="inline-source"><pre><code><span class="ln">78</span>scheduler_config[&quot;scheduler_cls&quot;] = (
+<span class="ln">79</span>    &quot;vllm_ascend.core.recompute_scheduler.AsyncRecomputeScheduler&quot;
+<span class="ln">80</span>    if vllm_scheduler_config.async_scheduling
+<span class="ln">81</span>    else &quot;vllm_ascend.core.recompute_scheduler.RecomputeScheduler&quot;
+<span class="ln">82</span>)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/core/recompute_scheduler.py#L78-L82" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/core/recompute_scheduler.py · L78–82</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/core/recompute_scheduler.py:78" aria-label="复制源码位置 vllm_ascend/core/recompute_scheduler.py:78">复制</button></figcaption></figure><h3>先尝试保留 KV，再决定恢复方式</h3><p>运行请求缺 KV 并选中抢占对象后，<code>_preempt_or_recompute()</code> 先调用连接器可选的 <code>update_state_before_preempt</code>。配置 PreemptOffloadConnector 时可尝试将已算 KV 保存到 CPU；缺少该能力或保存失败时，进入回退分支。</p><figure class="inline-source"><pre><code><span class="ln">134</span>connector = self.connector
+<span class="ln">135</span>preempt_hook = getattr(connector, &quot;update_state_before_preempt&quot;, None) if connector is not None else None
+<span class="ln">136</span>offloaded = False
+<span class="ln">137</span>offload_raised = False
+<span class="ln">138</span>if preempt_hook is not None:
+<span class="ln">139</span>    try:
+<span class="ln">140</span>        block_ids = self.kv_cache_manager.get_block_ids(request.request_id)
+<span class="ln">141</span>        offloaded = bool(
+<span class="ln">142</span>            preempt_hook(
+<span class="ln">143</span>                request,
+<span class="ln">144</span>                block_ids,
+<span class="ln">145</span>                request.num_computed_tokens,
+<span class="ln">146</span>            )
+<span class="ln">147</span>        )</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/core/recompute_scheduler.py#L134-L147" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/core/recompute_scheduler.py · L134–147</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/core/recompute_scheduler.py:134" aria-label="复制源码位置 vllm_ascend/core/recompute_scheduler.py:134">复制</button></figcaption></figure><div class="schedule-table-scroll" tabindex="0" role="region" aria-label="本基线 D 侧抢占分支"><table class="schedule-table"><caption>本基线 D 侧抢占分支</caption><thead><tr><th scope="col">条件</th><th scope="col">处理</th><th scope="col">主要代价 / 边界</th></tr></thead><tbody><tr><th scope="row">KV 保存成功</th><td>调用公共 _preempt_request，留在本地等待；恢复时由连接器还原 KV</td><td>CPU 容量、设备与主机之间的数据拷贝</td></tr><tr><th scope="row">保存失败或不可用，允许回 P</th><td>登记 recomputed 请求，结束当前 D 侧请求并向上返回重算标记</td><td>代理重新组织请求，P 再处理上下文并交接 KV</td></tr><tr><th scope="row">保存失败且 finegrained_tp_config.requires_graph 为真</th><td>直接中止，禁止回 P 重算</td><td>不能把所有失败都理解为自动重试</td></tr></tbody></table></div><figure class="inline-source"><pre><code><span class="ln">157</span>if not offloaded:
+<span class="ln">158</span>    # Mirror the config gate: only a real split (size &gt; 1) forbids the return to P.
+<span class="ln">159</span>    ftpc = get_ascend_config().finegrained_tp_config
+<span class="ln">160</span>    if ftpc.requires_graph(self.vllm_config):
+<span class="ln">161</span>        logger.error(
+<span class="ln">162</span>            &quot;KV offload failed with fine-grained TP enabled; aborting the request instead &quot;
+<span class="ln">163</span>            &quot;of returning it to P for recomputation: request_id=%s, &quot;
+<span class="ln">164</span>            &quot;num_computed_tokens=%d&quot;,
+<span class="ln">165</span>            request.request_id,
+<span class="ln">166</span>            request.num_computed_tokens,
+<span class="ln">167</span>        )
+<span class="ln">168</span>        self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+<span class="ln">169</span>        return False</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/core/recompute_scheduler.py#L157-L169" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/core/recompute_scheduler.py · L157–169</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/core/recompute_scheduler.py:157" aria-label="复制源码位置 vllm_ascend/core/recompute_scheduler.py:157">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">178</span>    self._finish_recomputed_request(request)
+<span class="ln">179</span>    return False
+<span class="ln">180</span>
+<span class="ln">181</span>super()._preempt_request(
+<span class="ln">182</span>    request,
+<span class="ln">183</span>    timestamp,
+<span class="ln">184</span>    drop_stale_output=drop_stale_output,
+<span class="ln">185</span>)
+<span class="ln">186</span>return True</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/core/recompute_scheduler.py#L178-L186" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/core/recompute_scheduler.py · L178–186</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/core/recompute_scheduler.py:178" aria-label="复制源码位置 vllm_ascend/core/recompute_scheduler.py:178">复制</button></figcaption></figure><p>PreemptOffloadConnector 的内存预算、恢复顺序和 MultiConnector 组合需要单独配置；仅打开 recompute 开关不会自动获得 CPU 卸载能力。此处介绍分支边界，具体配置参见本基线的<a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/docs/source/user_guide/feature_guide/preempt_offload_connector.md">Preempt Offload Guide</a>。</p><h3>回到 P 重算，需要代理接住信号</h3><p>回退时 Scheduler 并不直接向 P 发 HTTP 请求。它在结果中返回空的 token 列表，设置 <code>finish_reason=STOP</code> 和 <code>stop_reason="recomputed"</code>。部署必须有识别这一标记的代理重试逻辑，才能完成 P → D 的再次交接。</p><figure class="inline-source"><pre><code><span class="ln">1054</span>recomputed_by_client: dict[int, list[EngineCoreOutput]] = {}
+<span class="ln">1055</span>for req_info in getattr(scheduler_output, &quot;recomputed_reqs&quot;, None) or []:
+<span class="ln">1056</span>    logger.warning(
+<span class="ln">1057</span>        &quot;Recompute triggered for request %s.&quot;,
+<span class="ln">1058</span>        req_info.request_id,
+<span class="ln">1059</span>    )
+<span class="ln">1060</span>    recomputed_by_client.setdefault(req_info.client_index, []).append(
+<span class="ln">1061</span>        EngineCoreOutput(
+<span class="ln">1062</span>            request_id=req_info.request_id,
+<span class="ln">1063</span>            new_token_ids=[],
+<span class="ln">1064</span>            finish_reason=FinishReason.STOP,
+<span class="ln">1065</span>            stop_reason=&quot;recomputed&quot;,
+<span class="ln">1066</span>        )
+<span class="ln">1067</span>    )</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/core/recompute_scheduler.py#L1054-L1067" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/core/recompute_scheduler.py · L1054–1067</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/core/recompute_scheduler.py:1054" aria-label="复制源码位置 vllm_ascend/core/recompute_scheduler.py:1054">复制</button></figcaption></figure><p>本仓库示例代理检测到标记后，将已生成内容并入后续请求、调整剩余输出预算并重新分配实例。这是特定代理的恢复行为，不能推断任意 OpenAI 客户端都能自动完成；示例中的文本重组也不是通用的逐 token 无损恢复协议。</p><figure class="inline-source"><pre><code><span class="ln">1236</span>if stop_reason == &quot;recomputed&quot;:
+<span class="ln">1237</span>    retry = True
+<span class="ln">1238</span>    retry_count += 1
+<span class="ln">1239</span>    if chat_flag:
+<span class="ln">1240</span>        messages[0][&quot;content&quot;] = (
+<span class="ln">1241</span>            origin_prompt
+<span class="ln">1242</span>            + ([{&quot;type&quot;: &quot;text&quot;, &quot;text&quot;: generated_token}] if generated_token else [])
+<span class="ln">1243</span>            if isinstance(origin_prompt, list)
+<span class="ln">1244</span>            else (origin_prompt or &quot;&quot;) + generated_token
+<span class="ln">1245</span>        )
+<span class="ln">1246</span>    else:
+<span class="ln">1247</span>        req_data[&quot;prompt&quot;] = origin_prompt + generated_token
+<span class="ln">1248</span>    req_data[&quot;max_tokens&quot;] = origin_max_tokens - completion_tokens + retry_count
+<span class="ln">1249</span>    tmp_request_length = len(json.dumps(req_data).encode(&quot;utf-8&quot;))
+<span class="ln">1250</span>    instance_info = await reassign_instances(
+<span class="ln">1251</span>        api,
+<span class="ln">1252</span>        req_data,
+<span class="ln">1253</span>        tmp_request_length,
+<span class="ln">1254</span>        instance_info,
+<span class="ln">1255</span>        previous_prefiller_kv_released=released_kv,
+<span class="ln">1256</span>    )</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py#L1236-L1256" target="_blank" rel="noopener">vllm-ascend / examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py · L1236–1256</a><button type="button" class="copy-location" data-copy-location="examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py:1236" aria-label="复制源码位置 examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py:1236">复制</button></figcaption></figure><div class="mechanism-flow"><span>D 侧缺 KV<br><small>保存失败，允许回 P</small></span><b>标记 →</b><span>代理接收 recomputed<br><small>重组请求并重试</small></span><b>再执行 →</b><span>P 处理上下文 → D<br><small>重新交接 KV，继续生成</small></span></div><p>与<a href="../../mechanisms/scheduling/#recompute">公共 Scheduler 本地重算</a>的区别在于恢复责任和执行位置：本地路径由同一个引擎保留请求并推进；PD 回退路径需要代理、P 服务和 D 服务共同完成。两条路径都应结合请求标识、抢占次数、重算标记、KV 传输与延迟日志分析。</p><nav class="mechanism-pagination" aria-label="章节导航"><a href="#pd-7">回看：执行器与传输状态</a><a href="#pd-tradeoffs">继续：适用条件与代价</a></nav></div></section><section class="pd-tradeoffs wrap" id="pd-tradeoffs"><div class="kicker">CONDITIONS &amp; COSTS</div><h2>理解实现后，再看使用条件与代价。</h2><p>本页解释默认 pull 路径，不预设拆分后一定更快。收益还取决于请求长度、两端资源配置和实际传输开销。</p><div id="pd-notes"></div><div class="topic-finish"><a href="../">← 返回特性目录</a><a href="../../prompt/#reading-route">回看基础流程 →</a></div></section><template id="pd-channels-template"><figure id="pd-channels"><figcaption>Mooncake V2 pull：数据与控制通道</figcaption>
 <svg viewBox="0 0 600 178" role="img" aria-label="代理向 P 发起短请求，取得块位置并把原始请求交给 D。D 主动读取 P 的 KV 数据；D 调度器侧向 P 发送心跳和完成通知。回答经代理送回。">
 <defs><marker id="pd-channel-arrow" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9" fill="none" stroke="context-stroke" stroke-width="1.8"/></marker></defs>
 <g class="wires"><path d="M249 40H114"/><path d="M114 62H249"/><path d="M351 40H486"/><path d="M486 62H351"/><path class="bulk" d="M66 76V111H533V76"/><path class="control" d="M548 76V155H50V76"/></g>

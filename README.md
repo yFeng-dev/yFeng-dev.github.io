@@ -4,10 +4,10 @@
 
 - `/mechanisms/`：推理机制目录，并列组织基础流程、调度详解与异步调度。
 - `/prompt/`：基础流程，包含服务冷启动与一次请求的执行，保留原 URL 与章节锚点。
-- `/mechanisms/scheduling/`：调度详解，包含队列、资源约束、三轮演算与抢占。
+- `/mechanisms/scheduling/`：调度详解，包含队列、资源约束、KV 水位线、三轮演算、抢占与公共 Scheduler 的本地 recompute。
 - `/mechanisms/async-scheduling/`：异步调度，包含时间线、输出占位与昇腾 MRV2 执行路径。
 - `/features/`：特性目录。
-- `/features/pd/`：PD 分离、MooncakeConnectorV2、调度与执行器差异。
+- `/features/pd/`：PD 分离、MooncakeConnectorV2、调度与执行器差异，以及 D 侧 RecomputeScheduler 的 KV 卸载与回 P 重算。
 - `/features/afd/`：AFD 基础，Attention / FFN 职责、层级往返与三个仓库的配合。
 - KV Cache 池化目前为待补充专题。
 

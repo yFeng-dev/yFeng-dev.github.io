@@ -155,12 +155,12 @@ function readingNav(id,index){
   return '<nav class="reading-pagination" aria-label="章节前后导航">'+
     link(previous||{href:isPDPage?'#feature-overview':'#reading-route',title:isPDPage?'流程对照':'阅读路线'},previous?'← 上一节':'← 回到开头','reading-prev')+
     '<span class="reading-position">'+(at+1)+' / '+route.length+'</span>'+
-    link(next||{href:isPDPage?'#pd-tradeoffs':'../features/',title:isPDPage?'适用条件与代价':'浏览特性目录'},next?'下一节 →':'继续阅读 →','reading-next')+'</nav>';
+    link(next||{href:isPDPage?'#pd-recompute':'../features/',title:isPDPage?'D 侧抢占与 RecomputeScheduler':'浏览特性目录'},next?'下一节 →':'继续阅读 →','reading-next')+'</nav>';
 }
 function renderReadingContext(){
   $('source-revisions').innerHTML=repos.map(repo=>'<a href="https://github.com/vllm-project/'+repo.slug+'/tree/'+repo.sha+'" target="_blank" rel="noopener">'+esc(repo.name)+' <code>'+repo.sha.slice(0,8)+'</code></a>').join('');
   $('source-scope').innerHTML=(isPDPage?
-    '<p><strong>实现范围：</strong>昇腾 NPU、MooncakeConnectorV2 默认 pull，P / D 分别为 producer / consumer。use_layerwise=true 的逐层 push 不在本页主线内。</p><p><strong>配对示例：</strong>普通文本、全注意力；P / D 的 TP 相同，PP=PCP=DCP=1，KV heads 不复制。实际并行布局以各段说明为准。</p>':
+    '<p><strong>实现范围：</strong>昇腾 NPU、MooncakeConnectorV2 默认 pull，P / D 分别为 producer / consumer。use_layerwise=true 的逐层 push 不在本页主线内；RecomputeScheduler 的 D 侧恢复扩展在独立小节中说明。</p><p><strong>配对示例：</strong>普通文本、全注意力；P / D 的 TP 相同，PP=PCP=DCP=1，KV heads 不复制。实际并行布局以各段说明为准。</p>':
     '<p><strong>主线示例：</strong>Atlas A2、Qwen/Qwen3-0.6B，TP=PP=DP=1，默认 uni。双卡框图另采用 TP=2、PP=DP=1 和 mp。</p><p><strong>请求范围：</strong>普通文本聊天，说明同步计算主线；涉及异步执行和其他分支时，正文会单独注明。</p>')+
     '<p><strong>对照源码：</strong>代码片段、行号和链接均固定到上方提交。更新版本后的实现与默认配置可能不同；复制按钮取得相对文件路径与起始行号。</p>';
   if(!isPDPage)return;
