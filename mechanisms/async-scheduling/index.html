@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f8f8f5"><title>异步调度 | 推理图谱</title><meta name="description" content="对照同步主线，理解在途批次、输出占位和昇腾执行路径如何配合。"><link rel="stylesheet" href="../../assets/style.css"><link rel="stylesheet" href="../../assets/mechanisms.css"><script defer src="../../assets/app.js"></script><script defer src="../../assets/mechanisms.js"></script></head><body class="portal mechanisms-page"><div id="copy-status" class="visually-hidden" role="status" aria-live="polite"></div><header><div class="navwrap"><a class="brand" href="../../"><span class="brandicon">◈</span>推理图谱</a><span class="brand-en">Inference Atlas</span><nav aria-label="主导航"><a href="../../">主页</a><a href="../../mechanisms/" aria-current="page">推理机制</a><a href="../../features/">特性专题</a></nav></div></header><main><section class="feature-hero wrap"><div class="breadcrumb"><a href="../../">主页</a><span>/</span><a href="../">推理机制</a><span>/</span>异步调度</div><div class="kicker">INFERENCE MECHANISMS</div><h1>异步调度<span>让 Host 与设备衔接得更紧。</span></h1><p>对照同步主线，理解在途批次、输出占位和昇腾执行路径如何配合。</p><nav class="mechanism-siblings" aria-label="推理机制篇目"><a href="../../prompt/">基础流程</a><a href="../scheduling/">调度详解</a><a href="../async-scheduling/" aria-current="page">异步调度</a></nav></section><aside class="wrap mechanism-meta"><strong>源码基线</strong> <a href="https://github.com/vllm-project/vllm/tree/5ddf53fb5287fe15b5d7e70732dfd92f81636e97">vllm <code>5ddf53fb</code></a> · <a href="https://github.com/vllm-project/vllm-ascend/tree/94f44dbb923a64313a40710ef523dd1a234ba4cc">vllm-ascend <code>94f44dbb</code></a><span>整理于 2026-12-01</span><p>主线：普通自回归文本生成，TP=PP=DP=1，不启用推测解码、PD 或自定义调度器。昇腾采用本基线的 ModelRunner V2 路径。两仓节选用于解释职责衔接，不构成所有模型与配置的兼容性承诺。图表是教学演算，不是性能实测。</p></aside><div class="wrap mechanism-layout"><aside class="mechanism-outline"><strong>本篇路线</strong><a href="#boundary">异步调度改变哪一段</a><a href="#timeline">同步与异步的时间线</a><a href="#placeholders">结果没回来，为什么能继续排</a><a href="#ascend">昇腾端怎样接住计划</a><a href="#limits">边界与性能观察</a></aside><div class="mechanism-content"><section class="mechanism-section" id="boundary"><h2>异步调度改变哪一段</h2><p>同步主线是：生成计划、提交执行、等待结果、更新请求，再进入下一轮。异步调度允许 Host 在较早批次的结果尚未回收时继续准备和提交后续计划，用有限数量的在途批次重叠 Host 工作与设备执行。</p><p>同一请求下一 token 的实际计算仍依赖前一 token 的采样结果。提前准备的是计划与可预先确定的数据；真实 token 依赖由 Worker 的状态与执行顺序衔接。</p><div class="schedule-table-scroll" tabindex="0" role="region" aria-label="三个不同层次的“异步”"><table class="schedule-table"><caption>三个不同层次的“异步”</caption><thead><tr><th scope="col">层次</th><th scope="col">含义</th></tr></thead><tbody><tr><th scope="row">HTTP / AsyncLLM</th><td>客户端请求、流式输出与 Python 协程</td></tr><tr><th scope="row">EngineCore / AsyncScheduler</th><td>提前安排后续批次，维护未回收输出的占位状态</td></tr><tr><th scope="row">Worker / 设备流</th><td>设备执行、输出拷贝与 Host 工作在依赖允许时重叠</td></tr></tbody></table></div><figure class="inline-source"><pre><code><span class="ln">719</span>scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+<span class="ln">720</span>if scheduler_output.total_num_scheduled_tokens &gt; 0:
+<span class="ln">721</span>    self.num_executed_steps += 1
+<span class="ln">722</span>future = self.model_executor.execute_model(scheduler_output, non_block=True)
+<span class="ln">723</span>grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+<span class="ln">724</span>with self.log_error_detail(scheduler_output):
+<span class="ln">725</span>    model_output = self._wait_for_output(future)
+<span class="ln">726</span>    if model_output is None:
+<span class="ln">727</span>        model_output = self.model_executor.sample_tokens(grammar_output)
+<span class="ln">728</span>iteration_details = self._untimed_iteration_details(scheduler_output)
+<span class="ln">729</span>
+<span class="ln">730</span># Before processing the model output, process any aborts that happened
+<span class="ln">731</span># during the model execution.
+<span class="ln">732</span>self._process_aborts_queue()
+<span class="ln">733</span>engine_core_outputs = self.scheduler.update_from_output(
+<span class="ln">734</span>    scheduler_output, model_output
+<span class="ln">735</span>)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/engine/core.py#L719-L735" target="_blank" rel="noopener">vllm / vllm/v1/engine/core.py · L719–735</a><button type="button" class="copy-location" data-copy-location="vllm/v1/engine/core.py:719" aria-label="复制源码位置 vllm/v1/engine/core.py:719">复制</button></figcaption></figure><p><code>non_block=True</code> 本身不代表整个引擎已经采用异步调度：上面的普通 step 在更新调度状态前仍等待本轮结果。</p><nav class="mechanism-pagination" aria-label="章节导航"><a href="../">返回推理机制</a><a href="#timeline">下一节：同步与异步的时间线</a></nav></section><section class="mechanism-section" id="timeline"><h2>同步与异步的时间线</h2><p>下面是依赖关系示意。格子宽度不代表实测耗时，“可能重叠”也不代表两轮同一请求可以无依赖地同时计算。</p><div class="timeline-pair"><figure><figcaption>同步主线</figcaption><ol><li>Host：调度第 n 轮、准备输入</li><li>设备：执行并采样第 n 轮</li><li>Host：回收结果、更新状态</li><li>Host：调度第 n+1 轮</li></ol></figure><figure><figcaption>异步主线 · 队列有空位</figcaption><ol><li>提交第 n 轮，保留 future 与计划</li><li class="overlap">设备执行第 n 轮时，Host 可准备第 n+1 轮计划</li><li>队列满或无可继续调度工作时，等待较早批次结果</li><li>回收结果并修正状态，继续推进</li></ol></figure></div><p>EngineCore 维护有界 batch queue。它会优先填充可用批次槽位；需要回收时取出较早提交的结果，并用配对的 SchedulerOutput 更新状态。批次队列也服务于流水线并行，不能仅凭它存在就判断启用了 AsyncScheduler。</p><figure class="inline-source"><pre><code><span class="ln">832</span>if self.deferred_step is None:
+<span class="ln">833</span>    # Add this step&#x27;s future to the queue.
+<span class="ln">834</span>    batch_queue.appendleft((future, scheduler_output, exec_future))
+<span class="ln">835</span>    if len(batch_queue) &lt; self.batch_queue_size and (
+<span class="ln">836</span>        model_executed or self.scheduler.should_schedule()
+<span class="ln">837</span>    ):
+<span class="ln">838</span>        # Don&#x27;t block on next worker response unless the queue is full
+<span class="ln">839</span>        # or there are no more requests to schedule.
+<span class="ln">840</span>        return None, model_executed</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/engine/core.py#L832-L840" target="_blank" rel="noopener">vllm / vllm/v1/engine/core.py · L832–840</a><button type="button" class="copy-location" data-copy-location="vllm/v1/engine/core.py:832" aria-label="复制源码位置 vllm/v1/engine/core.py:832">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">852</span># Block until the next result is available.
+<span class="ln">853</span>future, scheduler_output, exec_model_fut = batch_queue.pop()
+<span class="ln">854</span>with self.log_error_detail(scheduler_output):
+<span class="ln">855</span>    model_output = self._wait_for_output(future)
+<span class="ln">856</span>    if model_output is None:
+<span class="ln">857</span>        # None from sample_tokens() implies that the original execute_model()
+<span class="ln">858</span>        # call failed - raise that exception.
+<span class="ln">859</span>        exec_model_fut.result()
+<span class="ln">860</span>        raise RuntimeError(&quot;unexpected error&quot;)
+<span class="ln">861</span>iteration_details = self._untimed_iteration_details(scheduler_output)
+<span class="ln">862</span>
+<span class="ln">863</span># Before processing the model output, process any aborts that happened
+<span class="ln">864</span># during the model execution.
+<span class="ln">865</span>self._process_aborts_queue()
+<span class="ln">866</span>engine_core_outputs = self.scheduler.update_from_output(
+<span class="ln">867</span>    scheduler_output, model_output
+<span class="ln">868</span>)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/engine/core.py#L852-L868" target="_blank" rel="noopener">vllm / vllm/v1/engine/core.py · L852–868</a><button type="button" class="copy-location" data-copy-location="vllm/v1/engine/core.py:852" aria-label="复制源码位置 vllm/v1/engine/core.py:852">复制</button></figcaption></figure><nav class="mechanism-pagination" aria-label="章节导航"><a href="#boundary">上一节：异步调度改变哪一段</a><a href="#placeholders">下一节：结果没回来，为什么能继续排</a></nav></section><section class="mechanism-section" id="placeholders"><h2>结果没回来，为什么能继续排</h2><p>调度器需要知道下一步有多少位置要算，但不一定需要在 CPU 上先拿到真实 token ID。普通同步公式因此扩展为：</p><div class="mechanism-formula">待计算位置 = num_tokens_with_spec + num_output_placeholders − num_computed_tokens</div><figure class="inline-source"><pre><code><span class="ln">837</span>num_new_tokens = (
+<span class="ln">838</span>    request.num_tokens_with_spec
+<span class="ln">839</span>    + request.num_output_placeholders
+<span class="ln">840</span>    - request.num_computed_tokens
+<span class="ln">841</span>)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L837-L841" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L837–841</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:837" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:837">复制</button></figcaption></figure><p><code>num_computed_tokens</code> 在调度后就向前推进；异步场景中它包含已安排、尚未回收的工作，不能直接当作设备已经完成的位置数。</p><figure class="inline-source"><pre><code><span class="ln">1924</span>#    computed tokens will be adjusted in update_from_output.
+<span class="ln">1925</span>num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+<span class="ln">1926</span>for req_id, num_scheduled_token in num_scheduled_tokens.items():
+<span class="ln">1927</span>    request = self.requests[req_id]
+<span class="ln">1928</span>    request.num_computed_tokens += num_scheduled_token
+<span class="ln">1929</span>    request.num_in_flight_tokens += num_scheduled_token
+<span class="ln">1930</span>    if self.defer_block_free:
+<span class="ln">1931</span>        # Record the in-flight step, to fence deferred block freeing.
+<span class="ln">1932</span>        request.last_sched_seq = self.sched_step_seq
+<span class="ln">1933</span>    request.is_prefill_chunk = request.num_computed_tokens &lt; (
+<span class="ln">1934</span>        request.num_tokens + request.num_output_placeholders</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1924-L1934" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1924–1934</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1924" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1924">复制</button></figcaption></figure><p>AsyncScheduler 跳过尚未完成的 prefill chunk，为预计会产生输出的步骤增加占位。普通无推测解码时，每个这样的步骤通常对应 1 个输出占位。</p><figure class="inline-source"><pre><code><span class="ln">29</span>for req_id in scheduler_output.num_scheduled_tokens:
+<span class="ln">30</span>    request = self.requests[req_id]
+<span class="ln">31</span>    if request.is_prefill_chunk:
+<span class="ln">32</span>        continue
+<span class="ln">33</span>
+<span class="ln">34</span>    # The request will generate num_sampled_tokens_per_step new tokens
+<span class="ln">35</span>    # plus num_spec_tokens in this scheduling step. Diffusion has no AR
+<span class="ln">36</span>    # bonus token (num_sampled_tokens_per_step == 0) — only the canvas
+<span class="ln">37</span>    # (spec) tokens.</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/async_scheduler.py#L29-L37" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/async_scheduler.py · L29–37</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/async_scheduler.py:29" aria-label="复制源码位置 vllm/v1/core/sched/async_scheduler.py:29">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">45</span>request.num_output_placeholders += (
+<span class="ln">46</span>    self.num_sampled_tokens_per_step + cur_num_spec_tokens
+<span class="ln">47</span>)
+<span class="ln">48</span>request.num_output_placeholder_steps += 1
+<span class="ln">49</span># Add placeholders for the new draft/spec tokens.
+<span class="ln">50</span># We will update the actual spec token ids in the worker process.
+<span class="ln">51</span>request.spec_token_ids = spec_token_placeholders</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/async_scheduler.py#L45-L51" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/async_scheduler.py · L45–51</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/async_scheduler.py:45" aria-label="复制源码位置 vllm/v1/core/sched/async_scheduler.py:45">复制</button></figcaption></figure><div class="schedule-table-scroll" tabindex="0" role="region" aria-label="仅用于理解计数的单请求例子"><table class="schedule-table"><caption>仅用于理解计数的单请求例子</caption><thead><tr><th scope="col">时刻</th><th scope="col">已知 token 数</th><th scope="col">计算进度</th><th scope="col">输出占位</th><th scope="col">下次待算</th></tr></thead><tbody><tr><th scope="row">4-token prompt 的 prefill 已调度、结果未回收</th><td>4</td><td>4</td><td>1</td><td>4 + 1 − 4 = 1</td></tr><tr><th scope="row">首个真实 token 已回收，尚未调度下一轮</th><td>5</td><td>4</td><td>0</td><td>5 + 0 − 4 = 1</td></tr></tbody></table></div><p>这两行是同一轮回收前后的简化快照，假设中间没有继续提交下一轮。占位消失、真实 token 加入后，待计算量仍一致。提前提交更多轮时必须同时考虑在途工作。</p><figure class="inline-source"><pre><code><span class="ln">3036</span>if not is_stale and request.num_output_placeholders &gt; 0:
+<span class="ln">3037</span>    # Resolve all returned tokens, including those trimmed at a stop.
+<span class="ln">3038</span>    request.num_output_placeholders -= num_new_tokens
+<span class="ln">3039</span>    assert request.num_output_placeholders &gt;= 0
+<span class="ln">3040</span>return new_token_ids, stopped</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L3036-L3040" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L3036–3040</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:3036" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:3036">复制</button></figcaption></figure><nav class="mechanism-pagination" aria-label="章节导航"><a href="#timeline">上一节：同步与异步的时间线</a><a href="#ascend">下一节：昇腾端怎样接住计划</a></nav></section><section class="mechanism-section" id="ascend"><h2>昇腾端怎样接住计划</h2><p>在本基线的 MRV2 路径中，NPUModelRunner 继承通用 GPUModelRunner；类名中的 GPU 并不意味着这条昇腾路径把计算送到 GPU。设备实现和执行上下文由昇腾侧适配，通用层保留请求与批次管理逻辑。</p><figure class="inline-source"><pre><code><span class="ln">159</span>class NPUModelRunner(GPUModelRunner):
+<span class="ln">160</span>    &quot;&quot;&quot;Model runner for Ascend NPUs.&quot;&quot;&quot;
+<span class="ln">161</span>
+<span class="ln">162</span>    # The base runner initializes this using self.pcp_manager_cls.
+<span class="ln">163</span>    pcp_manager: AscendPCPManager | None</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/worker/v2/model_runner.py#L159-L163" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/worker/v2/model_runner.py · L159–163</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/worker/v2/model_runner.py:159" aria-label="复制源码位置 vllm_ascend/worker/v2/model_runner.py:159">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">799</span>output = super().execute_model(
+<span class="ln">800</span>    scheduler_output,
+<span class="ln">801</span>    intermediate_tensors=intermediate_tensors,
+<span class="ln">802</span>    dummy_run=dummy_run,
+<span class="ln">803</span>    skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+<span class="ln">804</span>    is_profile=is_profile,
+<span class="ln">805</span>    context_len=context_len,
+<span class="ln">806</span>    valid_dummy_state_slots=valid_dummy_state_slots,
+<span class="ln">807</span>    **profile_kwargs,</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/worker/v2/model_runner.py#L799-L807" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/worker/v2/model_runner.py · L799–807</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/worker/v2/model_runner.py:799" aria-label="复制源码位置 vllm_ascend/worker/v2/model_runner.py:799">复制</button></figcaption></figure><p>NPUWorker 的采样入口委托给 runner。通用 runner 将采样结果封装为 AsyncOutput，并更新 Worker 本地请求状态；因此 Host 调度回收与 Worker 状态推进是不同的环节。</p><figure class="inline-source"><pre><code><span class="ln">1034</span>@torch.inference_mode()
+<span class="ln">1035</span>def sample_tokens(self, grammar_output: &quot;GrammarOutput&quot;) -&gt; ModelRunnerOutput | AsyncModelRunnerOutput:
+<span class="ln">1036</span>    output = self.model_runner.sample_tokens(grammar_output)
+<span class="ln">1037</span>    return output</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/worker/worker.py#L1034-L1037" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/worker/worker.py · L1034–1037</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/worker/worker.py:1034" aria-label="复制源码位置 vllm_ascend/worker/worker.py:1034">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">2376</span># Start async output copy here so that it can overlap with speculator proposal.
+<span class="ln">2377</span>async_output = AsyncOutput(
+<span class="ln">2378</span>    model_runner_output=model_runner_output,
+<span class="ln">2379</span>    sampler_output=sampler_output,
+<span class="ln">2380</span>    num_sampled_tokens=num_sampled,
+<span class="ln">2381</span>    main_stream=self.main_stream,
+<span class="ln">2382</span>    copy_stream=self.output_copy_stream,
+<span class="ln">2383</span>    check_ep_fault=self.check_ep_fault,
+<span class="ln">2384</span>    pending_aux_output=pending_aux_output,</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/worker/gpu/model_runner.py#L2376-L2384" target="_blank" rel="noopener">vllm / vllm/v1/worker/gpu/model_runner.py · L2376–2384</a><button type="button" class="copy-location" data-copy-location="vllm/v1/worker/gpu/model_runner.py:2376" aria-label="复制源码位置 vllm/v1/worker/gpu/model_runner.py:2376">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">2413</span># Postprocess results and update request states.
+<span class="ln">2414</span># NOTE: This is intentionally done after creating the AsyncOutput,
+<span class="ln">2415</span># ensuring that `copy_event` is recorded before calling postprocess.
+<span class="ln">2416</span># This sequencing may slightly reduce latency as async D2H copy does not
+<span class="ln">2417</span># need to wait for the postprocess to finish.
+<span class="ln">2418</span>self.postprocess_sampled(
+<span class="ln">2419</span>    input_batch.idx_mapping,
+<span class="ln">2420</span>    sampler_output.sampled_token_ids,
+<span class="ln">2421</span>    num_sampled,
+<span class="ln">2422</span>    num_rejected,
+<span class="ln">2423</span>    input_batch.query_start_loc,
+<span class="ln">2424</span>)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/worker/gpu/model_runner.py#L2413-L2424" target="_blank" rel="noopener">vllm / vllm/v1/worker/gpu/model_runner.py · L2413–2424</a><button type="button" class="copy-location" data-copy-location="vllm/v1/worker/gpu/model_runner.py:2413" aria-label="复制源码位置 vllm/v1/worker/gpu/model_runner.py:2413">复制</button></figcaption></figure><p>输出拷贝先等待计算流的必要结果，再发起异步拷贝；真正取回 CPU 输出时仍需要同步事件。异步把等待推迟到需要结果的位置，依赖并没有消失。</p><figure class="inline-source"><pre><code><span class="ln">147</span>with stream(copy_stream, main_stream):
+<span class="ln">148</span>    copy_stream.wait_stream(main_stream)
+<span class="ln">149</span>
+<span class="ln">150</span>    self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/worker/gpu/async_utils.py#L147-L150" target="_blank" rel="noopener">vllm / vllm/v1/worker/gpu/async_utils.py · L147–150</a><button type="button" class="copy-location" data-copy-location="vllm/v1/worker/gpu/async_utils.py:147" aria-label="复制源码位置 vllm/v1/worker/gpu/async_utils.py:147">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">192</span>def get_output(self) -&gt; ModelRunnerOutput:
+<span class="ln">193</span>    self.copy_event.synchronize()
+<span class="ln">194</span>
+<span class="ln">195</span>    # NOTE(woosuk): The following code is to ensure compatibility with
+<span class="ln">196</span>    # the existing model runner.
+<span class="ln">197</span>    # Going forward, we should keep the data structures as NumPy arrays
+<span class="ln">198</span>    # rather than Python lists.
+<span class="ln">199</span>    sampled_token_ids: list[list[int]] = self.sampled_token_ids.tolist()</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/worker/gpu/async_utils.py#L192-L199" target="_blank" rel="noopener">vllm / vllm/v1/worker/gpu/async_utils.py · L192–199</a><button type="button" class="copy-location" data-copy-location="vllm/v1/worker/gpu/async_utils.py:192" aria-label="复制源码位置 vllm/v1/worker/gpu/async_utils.py:192">复制</button></figcaption></figure><nav class="mechanism-pagination" aria-label="章节导航"><a href="#placeholders">上一节：结果没回来，为什么能继续排</a><a href="#limits">下一节：边界与性能观察</a></nav></section><section class="mechanism-section" id="limits"><h2>边界与性能观察</h2><h3>有限提前量与结果依赖</h3><p>在途批次受队列容量限制。结构化输出需要根据前序 token 更新 grammar 时，采样会暂缓，等依赖的输出回收后继续，不能无限向前排。</p><figure class="inline-source"><pre><code><span class="ln">827</span>else:
+<span class="ln">828</span>    # We need to defer sampling until we have processed the model
+<span class="ln">829</span>    # outputs from the prior steps.
+<span class="ln">830</span>    self.deferred_step = (scheduler_output, exec_future)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/engine/core.py#L827-L830" target="_blank" rel="noopener">vllm / vllm/v1/engine/core.py · L827–830</a><button type="button" class="copy-location" data-copy-location="vllm/v1/engine/core.py:827" aria-label="复制源码位置 vllm/v1/engine/core.py:827">复制</button></figcaption></figure><h3>结束与抢占也要处理在途状态</h3><p>请求停止后，要核对在途输出的归属；请求被抢占后，旧批次的结果不能再次修改已重置的计数。本基线记录 stale 输出并清理占位，具体是否继续交付旧输出取决于抢占路径，不能统一理解为全部丢弃。</p><figure class="inline-source"><pre><code><span class="ln">1892</span>    request.spec_token_ids = []
+<span class="ln">1893</span># Async scheduling: mark all in-flight output as stale. Its tokens are
+<span class="ln">1894</span># still delivered on return (dropping them would perturb spec-decode
+<span class="ln">1895</span># acceptance) but must not mutate the reset counters; each step drains
+<span class="ln">1896</span># its share in update_from_output. num_in_flight_tokens already
+<span class="ln">1897</span># includes any undrained stale share, so assign rather than accumulate.
+<span class="ln">1898</span># An undrained drop-mode share stays dropped: its positions have
+<span class="ln">1899</span># already been resampled.
+<span class="ln">1900</span>request.drop_stale_output = drop_stale_output or (
+<span class="ln">1901</span>    request.drop_stale_output and request.num_stale_output_tokens &gt; 0
+<span class="ln">1902</span>)
+<span class="ln">1903</span>request.num_stale_output_tokens = request.num_in_flight_tokens
+<span class="ln">1904</span>request.num_output_placeholders = 0
+<span class="ln">1905</span>request.num_output_placeholder_steps = 0
+<span class="ln">1906</span>request.num_preemptions += 1</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1892-L1906" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1892–1906</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1892" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1892">复制</button></figcaption></figure><div class="schedule-table-scroll" tabindex="0" role="region" aria-label="用实际测量判断是否减少了等待"><table class="schedule-table"><caption>用实际测量判断是否减少了等待</caption><thead><tr><th scope="col">现象</th><th scope="col">优先观察</th><th scope="col">对照条件</th></tr></thead><tbody><tr><th scope="row">NPU 两次执行之间有空隙</th><td>CPU 调度、输入准备、结果拷贝及同步点</td><td>相同模型、输入输出长度分布和并发</td></tr><tr><th scope="row">首 token 延迟升高</th><td>排队时长、prefill 分块、共批 decode 数量</td><td>分开统计排队与首次计算耗时</td></tr><tr><th scope="row">逐 token 间隔波动</th><td>每轮 batch 规模、Host 阻塞、抢占和通信</td><td>比较分位数，不只比较平均值</td></tr><tr><th scope="row">吞吐变化不明显</th><td>设备是否已饱和、Host 是否真是瓶颈</td><td>同时记录硬件、两仓版本及有效配置</td></tr></tbody></table></div><p>异步调度旨在减少可重叠的 Host 等待。若主要瓶颈在模型计算或通信，收益需要实测；它不会增加 KV 容量，也不能消除自回归依赖。启用前应核对目标版本、实际 Scheduler 类、runner 与并行配置，不把其他版本的默认值直接套用到本页。</p><nav class="mechanism-pagination" aria-label="章节导航"><a href="#ascend">上一节：昇腾端怎样接住计划</a><a href="../../features/">继续探索：特性专题</a></nav></section></div></div></main><footer><div class="wrap"><a class="brand" href="../../">推理图谱</a><span>yFeng-dev · vLLM × Ascend</span></div></footer></body></html>

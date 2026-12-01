@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f8f8f5"><title>调度详解 | 推理图谱</title><meta name="description" content="沿请求生命周期与三个轮次，理解 token 预算、请求槽位、KV 容量和抢占怎样共同决定执行。"><link rel="stylesheet" href="../../assets/style.css"><link rel="stylesheet" href="../../assets/mechanisms.css"><script defer src="../../assets/app.js"></script><script defer src="../../assets/mechanisms.js"></script></head><body class="portal mechanisms-page"><div id="copy-status" class="visually-hidden" role="status" aria-live="polite"></div><header><div class="navwrap"><a class="brand" href="../../"><span class="brandicon">◈</span>推理图谱</a><span class="brand-en">Inference Atlas</span><nav aria-label="主导航"><a href="../../">主页</a><a href="../../mechanisms/" aria-current="page">推理机制</a><a href="../../features/">特性专题</a></nav></div></header><main><section class="feature-hero wrap"><div class="breadcrumb"><a href="../../">主页</a><span>/</span><a href="../">推理机制</a><span>/</span>调度详解</div><div class="kicker">INFERENCE MECHANISMS</div><h1>调度详解<span>从队列，到一轮真正执行的计划。</span></h1><p>沿请求生命周期与三个轮次，理解 token 预算、请求槽位、KV 容量和抢占怎样共同决定执行。</p><nav class="mechanism-siblings" aria-label="推理机制篇目"><a href="../../prompt/">基础流程</a><a href="../scheduling/" aria-current="page">调度详解</a><a href="../async-scheduling/">异步调度</a></nav></section><aside class="wrap mechanism-meta"><strong>源码基线</strong> <a href="https://github.com/vllm-project/vllm/tree/5ddf53fb5287fe15b5d7e70732dfd92f81636e97">vllm <code>5ddf53fb</code></a> · <a href="https://github.com/vllm-project/vllm-ascend/tree/94f44dbb923a64313a40710ef523dd1a234ba4cc">vllm-ascend <code>94f44dbb</code></a><span>整理于 2026-12-01</span><p>主线：普通自回归文本生成，TP=PP=DP=1，不启用推测解码、PD 或自定义调度器。昇腾采用本基线的 ModelRunner V2 路径。两仓节选用于解释职责衔接，不构成所有模型与配置的兼容性承诺。图表是教学演算，不是性能实测。</p></aside><div class="wrap mechanism-layout"><aside class="mechanism-outline"><strong>本篇路线</strong><a href="#lifecycle">请求状态与本轮计划</a><a href="#decision">一轮如何形成</a><a href="#rounds">跟随三个轮次演算</a><a href="#blocking">等待、跳过与抢占</a><a href="#execution">计划如何交给昇腾执行</a></aside><div class="mechanism-content"><section class="mechanism-section" id="lifecycle"><h2>请求状态与本轮计划</h2><p>基础流程回答“请求经过哪些组件”，这里继续追踪同一请求在多轮调度中的变化。普通新请求进入 waiting，被接纳后进入 running；running 同时包含 decode 和未完成的分块 prefill。处于 running，并不保证本轮一定分到计算量。</p><div class="mechanism-flow"><span>waiting<br><small>等待资源与就绪条件</small></span><b>接纳 →</b><span>running<br><small>每轮重新决定计算量</small></span><b>结束 →</b><span>finished<br><small>释放活跃资源</small></span></div><p>资源不足时，running 中的请求还可能被抢占，回到等待队列。队列描述跨轮状态；<code>SchedulerOutput.num_scheduled_tokens</code> 描述这一轮真正要执行的请求及数量。</p><figure class="inline-source"><pre><code><span class="ln">1694</span>        self.prefill_capacity_bound = num_waiting &gt; len(self.deferred_waiting)
+<span class="ln">1695</span>
+<span class="ln">1696</span># Check if the scheduling constraints are satisfied.
+<span class="ln">1697</span>total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+<span class="ln">1698</span>assert total_num_scheduled_tokens &lt;= self.max_num_scheduled_tokens
+<span class="ln">1699</span>
+<span class="ln">1700</span>assert token_budget &gt;= 0
+<span class="ln">1701</span>assert input_budget &gt;= 0
+<span class="ln">1702</span>assert len(self.running) &lt;= self.max_num_running_reqs
+<span class="ln">1703</span># Since some requests in the RUNNING queue may not be scheduled in
+<span class="ln">1704</span># this step, the total number of scheduled requests can be smaller than
+<span class="ln">1705</span># len(self.running).
+<span class="ln">1706</span>assert len(scheduled_new_reqs) + len(scheduled_running_reqs) &lt;= len(
+<span class="ln">1707</span>    self.running</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1694-L1707" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1694–1707</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1694" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1694">复制</button></figcaption></figure><p>上面的约束专门允许“本轮执行数小于 running 数”。因此排查一个请求为什么没跑时，需要查看本轮计划，不能只查看它是否在 running。</p><nav class="mechanism-pagination" aria-label="章节导航"><a href="../">返回推理机制</a><a href="#decision">下一节：一轮如何形成</a></nav></section><section class="mechanism-section" id="decision"><h2>一轮如何形成</h2><p>调度器先逐条推进 running，再在允许接纳时考察 waiting。对每条候选，计算待处理位置、裁剪预算、申请 KV，成功后立即写入本轮计划。选请求与分配 token 是同一个过程。</p><figure class="inline-source"><pre><code><span class="ln">837</span>num_new_tokens = (
+<span class="ln">838</span>    request.num_tokens_with_spec
+<span class="ln">839</span>    + request.num_output_placeholders
+<span class="ln">840</span>    - request.num_computed_tokens
+<span class="ln">841</span>)
+<span class="ln">842</span>if 0 &lt; long_prefill_token_threshold &lt; num_new_tokens:
+<span class="ln">843</span>    num_new_tokens = long_prefill_token_threshold
+<span class="ln">844</span>num_new_tokens = min(
+<span class="ln">845</span>    num_new_tokens, token_budget, input_budget - draft_slots
+<span class="ln">846</span>)
+<span class="ln">847</span>
+<span class="ln">848</span># Make sure the input position does not exceed the max model len.
+<span class="ln">849</span># This is necessary when using spec decoding.
+<span class="ln">850</span>num_new_tokens = min(
+<span class="ln">851</span>    num_new_tokens,
+<span class="ln">852</span>    self.max_model_len
+<span class="ln">853</span>    - request.num_computed_tokens
+<span class="ln">854</span>    - self.num_sampled_tokens_per_step,
+<span class="ln">855</span>)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L837-L855" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L837–855</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:837" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:837">复制</button></figcaption></figure><div class="schedule-table-scroll" tabindex="0" role="region" aria-label="三个资源条件共同限制执行"><table class="schedule-table"><caption>三个资源条件共同限制执行</caption><thead><tr><th scope="col">条件</th><th scope="col">限制什么</th><th scope="col">容易混淆的地方</th></tr></thead><tbody><tr><th scope="row">token 预算</th><td>本轮整批计算位置总数</td><td>不是每条请求各有一份，也不是输出 token 总数</td></tr><tr><th scope="row">请求槽位</th><td>可接纳的运行请求数量</td><td>本轮暂未执行的 running 请求仍可能占用槽位</td></tr><tr><th scope="row">KV 容量</th><td>本轮新增位置所需缓存空间</td><td>有 token 预算也可能分配失败；块大小不等于本轮 token 数</td></tr></tbody></table></div><figure class="inline-source"><pre><code><span class="ln">1094</span>while True:
+<span class="ln">1095</span>    # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
+<span class="ln">1096</span>    # in `running` but still hold a model-runner request slot.
+<span class="ln">1097</span>    num_running = len(self.running) + self.num_waiting_for_streaming_input
+<span class="ln">1098</span>    loads_only = (
+<span class="ln">1099</span>        num_running &gt;= self.max_num_active_reqs or token_budget &lt;= 0
+<span class="ln">1100</span>    )
+<span class="ln">1101</span>    if not loads_only:
+<span class="ln">1102</span>        # Requests holding KV blocks are always drained first, and are
+<span class="ln">1103</span>        # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
+<span class="ln">1104</span>        request_queue = self.kv_holding_waiting
+<span class="ln">1105</span>        if not request_queue and self._pause_state == PauseState.UNPAUSED:
+<span class="ln">1106</span>            request_queue = self._next_waiting_queue(take_async_kv)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1094-L1106" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1094–1106</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1094" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1094">复制</button></figcaption></figure><p>无推测解码和异步占位时，待计算量可简化为“已有 token 数 − 已计算位置数”。prefill 可以一次推进多个位置；普通 decode 通常推进一个位置。最后一次 prefill 采样出的首 token，要到后续 forward 才计算它自身的 KV。</p><figure class="inline-source"><pre><code><span class="ln">1013</span>req_to_new_blocks[request_id] = new_blocks
+<span class="ln">1014</span>num_scheduled_tokens[request_id] = num_new_tokens
+<span class="ln">1015</span>token_budget -= num_new_tokens
+<span class="ln">1016</span>input_budget -= num_new_tokens + draft_slots</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1013-L1016" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1013–1016</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1013" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1013">复制</button></figcaption></figure><nav class="mechanism-pagination" aria-label="章节导航"><a href="#lifecycle">上一节：请求状态与本轮计划</a><a href="#rounds">下一节：跟随三个轮次演算</a></nav></section><section class="mechanism-section" id="rounds"><h2>跟随三个轮次演算</h2><p>沿用基础流程的 A/B/C/D/E 案例。每轮预算 512，最多 4 条运行请求，启用分块 prefill，无前缀命中与额外阈值，KV 充足。A/B 已在 decode，C/D/E 的 prompt 长度分别为 400/300/20。约定 A 在第二轮结果回收时结束，其他请求继续生成。</p><div class="round-controls" role="group" aria-label="选择调度轮次"><button type="button" data-schedule-round="0" aria-pressed="true">第一轮</button><button type="button" data-schedule-round="1" aria-pressed="false">第二轮</button><button type="button" data-schedule-round="2" aria-pressed="false">第三轮</button></div><div id="schedule-round-view" aria-live="polite"></div><noscript><p>第一轮：A:1、B:1、C:400、D:110，合计 512。第二轮：A:1、B:1、C:1、D:190，合计 193，槽位已满，E 仍等待；回收结果后 A 结束。第三轮：B:1、C:1、D:1、E:20，合计 23。</p></noscript><p>新接纳的请求直接加入当前计划，不需要再回到 running 循环。完成请求腾出的槽位，才能用于后续接纳。</p><figure class="inline-source"><pre><code><span class="ln">1620</span>request = request_queue.pop_request()
+<span class="ln">1621</span>self.deferred_waiting.discard(request)
+<span class="ln">1622</span>self.running.append(request)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1620-L1622" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1620–1622</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1620" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1620">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">1644</span>num_scheduled_tokens[request_id] = num_new_tokens
+<span class="ln">1645</span>token_budget -= num_new_tokens
+<span class="ln">1646</span>input_budget -= num_new_tokens + draft_slots</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1644-L1646" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1644–1646</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1644" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1644">复制</button></figcaption></figure><nav class="mechanism-pagination" aria-label="章节导航"><a href="#decision">上一节：一轮如何形成</a><a href="#blocking">下一节：等待、跳过与抢占</a></nav></section><section class="mechanism-section" id="blocking"><h2>等待、跳过与抢占</h2><div class="schedule-table-scroll" tabindex="0" role="region" aria-label="候选未被安排时，下一步是什么"><table class="schedule-table"><caption>候选未被安排时，下一步是什么</caption><thead><tr><th scope="col">场景</th><th scope="col">处理方式</th><th scope="col">后面的请求还有机会吗</th></tr></thead><tbody><tr><th scope="row">grammar 等条件未就绪</th><td>暂存该请求并 continue</td><td>可以继续考察后续候选</td></tr><tr><th scope="row">关闭分块且 prompt 超过剩余预算</th><td>break，结束本轮普通接纳</td><td>不会自动找后面的短请求填空</td></tr><tr><th scope="row">waiting 请求申请 KV 失败</th><td>break，结束本轮普通接纳</td><td>这一接纳循环停止</td></tr><tr><th scope="row">running 请求申请 KV 失败</th><td>尝试抢占并重试，失败时停止推进</td><td>需要结合牺牲请求与剩余资源判断</td></tr></tbody></table></div><figure class="inline-source"><pre><code><span class="ln">1122</span>request = request_queue.peek_request()
+<span class="ln">1123</span>request_id = request.request_id
+<span class="ln">1124</span>
+<span class="ln">1125</span>ready_to_schedule = self._handle_blocked_waiting_request(request)
+<span class="ln">1126</span>if not ready_to_schedule:
+<span class="ln">1127</span>    skip_request(request_queue)
+<span class="ln">1128</span>    continue</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1122-L1128" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1122–1128</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1122" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1122">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">1401</span># chunked prefill has to be enabled explicitly to allow
+<span class="ln">1402</span># pooling requests to be chunked
+<span class="ln">1403</span>if (
+<span class="ln">1404</span>    not self.scheduler_config.enable_chunked_prefill
+<span class="ln">1405</span>    and num_new_tokens &gt; request_token_budget
+<span class="ln">1406</span>    and not self.is_mm_encoder_only
+<span class="ln">1407</span>):
+<span class="ln">1408</span>    # If chunked_prefill is disabled,
+<span class="ln">1409</span>    # we can stop the scheduling here.
+<span class="ln">1410</span>    break
+<span class="ln">1411</span>
+<span class="ln">1412</span>num_new_tokens = min(num_new_tokens, request_token_budget)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1401-L1412" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1401–1412</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1401" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1401">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">1532</span>if new_blocks is None:
+<span class="ln">1533</span>    # The request cannot be scheduled.
+<span class="ln">1534</span>
+<span class="ln">1535</span>    # NOTE: we need to untouch the request from the encode cache
+<span class="ln">1536</span>    # manager
+<span class="ln">1537</span>    if request.has_encoder_inputs:
+<span class="ln">1538</span>        self.encoder_cache_manager.free(request)
+<span class="ln">1539</span>    break</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1532-L1539" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1532–1539</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1532" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1532">复制</button></figcaption></figure><h3>抢占的代价：重新建立计算进度</h3><p>默认 FCFS 路径从 running 尾部选取牺牲请求；priority 路径按优先级与到达时间选择。被抢占不等于被取消：释放块、重置进度后，请求回到等待队列。再次接纳时可能复用仍可用的前缀，剩余部分需要重算。</p><figure class="inline-source"><pre><code><span class="ln">928</span># The request cannot be scheduled.
+<span class="ln">929</span># Preempt the lowest-priority request.
+<span class="ln">930</span>if self.policy == SchedulingPolicy.PRIORITY:
+<span class="ln">931</span>    preempted_req = max(
+<span class="ln">932</span>        self.running,
+<span class="ln">933</span>        key=lambda r: (r.priority, r.arrival_time),
+<span class="ln">934</span>    )
+<span class="ln">935</span>else:
+<span class="ln">936</span>    preempted_req = self.running[-1]</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L928-L936" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L928–936</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:928" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:928">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">1881</span>    &quot;Only running requests can be preempted&quot;
+<span class="ln">1882</span>)
+<span class="ln">1883</span>if self.aux_output_connector is not None:
+<span class="ln">1884</span>    self.aux_output_connector.request_finished(request)
+<span class="ln">1885</span>self._free_request_blocks(request)
+<span class="ln">1886</span>self.encoder_cache_manager.free(request)
+<span class="ln">1887</span>self._pending_encoder_input_ids.pop(request.request_id, None)
+<span class="ln">1888</span>self._inflight_prefills.discard(request)
+<span class="ln">1889</span>request.status = RequestStatus.PREEMPTED
+<span class="ln">1890</span>request.num_computed_tokens = 0
+<span class="ln">1891</span>if request.spec_token_ids:</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1881-L1891" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1881–1891</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1881" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1881">复制</button></figcaption></figure><figure class="inline-source"><pre><code><span class="ln">1903</span>request.num_stale_output_tokens = request.num_in_flight_tokens
+<span class="ln">1904</span>request.num_output_placeholders = 0
+<span class="ln">1905</span>request.num_output_placeholder_steps = 0
+<span class="ln">1906</span>request.num_preemptions += 1
+<span class="ln">1907</span>if self.collect_stats:
+<span class="ln">1908</span>    self._num_preempted_reqs += 1
+<span class="ln">1909</span>    request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
+<span class="ln">1910</span>
+<span class="ln">1911</span># Put the request back to the waiting queue.
+<span class="ln">1912</span>self.waiting.prepend_request(request)
+<span class="ln">1913</span>self.reset_preempted_req_ids.add(request.request_id)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1903-L1914" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1903–1914</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1903" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1903">复制</button></figcaption></figure><p>本轮发生抢占后，普通 waiting 接纳阶段会跳过，避免刚释放资源就继续接纳新请求。</p><figure class="inline-source"><pre><code><span class="ln">1064</span># Next, schedule the WAITING requests.
+<span class="ln">1065</span>if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+<span class="ln">1066</span>    if self.cache_aware_window and not defer_prefills:
+<span class="ln">1067</span>        self._reorder_waiting_by_cached_prefix()</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1064-L1067" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1064–1067</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1064" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1064">复制</button></figcaption></figure><nav class="mechanism-pagination" aria-label="章节导航"><a href="#rounds">上一节：跟随三个轮次演算</a><a href="#execution">下一节：计划如何交给昇腾执行</a></nav></section><section class="mechanism-section" id="execution"><h2>计划如何交给昇腾执行</h2><div class="mechanism-flow"><span>Scheduler<br><small>形成计划</small></span><b>→</b><span>Executor<br><small>uni / multiproc 下发</small></span><b>→</b><span>NPUWorker / Runner<br><small>准备输入并执行模型</small></span></div><p>公共调度器决定本轮算哪些请求、多少位置。执行器把计划交给 Worker；昇腾端按计划准备输入、KV 映射和设备执行。单卡与多进程执行器的调用细节可回看<a href="../../prompt/#runtime-2">基础流程的调度与下发</a>。</p><figure class="inline-source"><pre><code><span class="ln">719</span>scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+<span class="ln">720</span>if scheduler_output.total_num_scheduled_tokens &gt; 0:
+<span class="ln">721</span>    self.num_executed_steps += 1
+<span class="ln">722</span>future = self.model_executor.execute_model(scheduler_output, non_block=True)
+<span class="ln">723</span>grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+<span class="ln">724</span>with self.log_error_detail(scheduler_output):
+<span class="ln">725</span>    model_output = self._wait_for_output(future)
+<span class="ln">726</span>    if model_output is None:
+<span class="ln">727</span>        model_output = self.model_executor.sample_tokens(grammar_output)
+<span class="ln">728</span>iteration_details = self._untimed_iteration_details(scheduler_output)
+<span class="ln">729</span>
+<span class="ln">730</span># Before processing the model output, process any aborts that happened
+<span class="ln">731</span># during the model execution.
+<span class="ln">732</span>self._process_aborts_queue()</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/engine/core.py#L719-L732" target="_blank" rel="noopener">vllm / vllm/v1/engine/core.py · L719–732</a><button type="button" class="copy-location" data-copy-location="vllm/v1/engine/core.py:719" aria-label="复制源码位置 vllm/v1/engine/core.py:719">复制</button></figcaption></figure><p>本基线的 NPUModelRunner 复用通用执行循环，同时在昇腾封装中接入 NPU 运行上下文与设备实现。扩展调度策略时应区分公共 Scheduler、昇腾自定义 Scheduler，以及 Worker 的执行职责。</p><figure class="inline-source"><pre><code><span class="ln">799</span>output = super().execute_model(
+<span class="ln">800</span>    scheduler_output,
+<span class="ln">801</span>    intermediate_tensors=intermediate_tensors,
+<span class="ln">802</span>    dummy_run=dummy_run,
+<span class="ln">803</span>    skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+<span class="ln">804</span>    is_profile=is_profile,
+<span class="ln">805</span>    context_len=context_len,
+<span class="ln">806</span>    valid_dummy_state_slots=valid_dummy_state_slots,
+<span class="ln">807</span>    **profile_kwargs,</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/worker/v2/model_runner.py#L799-L807" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/worker/v2/model_runner.py · L799–807</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/worker/v2/model_runner.py:799" aria-label="复制源码位置 vllm_ascend/worker/v2/model_runner.py:799">复制</button></figcaption></figure><h3>调参数时先找约束</h3><p>增大 token 预算可能让单轮处理更多位置，也会改变 prefill 与 decode 的共批情况；增大请求上限还需要 KV 容量支撑。先记录等待量、每轮计算量、活跃请求数与抢占，再比较 TTFT、逐 token 间隔和吞吐，不能仅凭预算大小判断性能。</p><nav class="mechanism-pagination" aria-label="章节导航"><a href="#blocking">上一节：等待、跳过与抢占</a><a href="../async-scheduling/">继续阅读：异步调度</a></nav></section></div></div></main><footer><div class="wrap"><a class="brand" href="../../">推理图谱</a><span>yFeng-dev · vLLM × Ascend</span></div></footer></body></html>
