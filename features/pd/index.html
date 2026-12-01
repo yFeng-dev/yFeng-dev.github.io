@@ -11,7 +11,7 @@
 <script defer src="../../assets/content.js"></script><script defer src="../../assets/app.js"></script><script defer src="../../assets/pd-boot.js"></script><script defer src="../../assets/pd-sources.js"></script><script defer src="../../assets/guide.js"></script></head>
 <body data-page="pd">
 <div id="copy-status" class="visually-hidden" role="status" aria-live="polite"></div>
-<header><div class="navwrap"><a class="brand" href="../../"><span class="brandicon">◈</span>推理图谱</a><span class="brand-en">Inference Atlas</span><nav aria-label="主导航"><a href="../../" >主页</a><a href="../../prompt/" >基础流程</a><a href="../../features/" aria-current="page">特性</a></nav><a class="gitlink" href="https://github.com/yFeng-dev/yFeng-dev.github.io" aria-label="在 GitHub 查看本站源码">GitHub ↗</a></div></header>
+<header><div class="navwrap"><a class="brand" href="../../"><span class="brandicon">◈</span>推理图谱</a><span class="brand-en">Inference Atlas</span><nav aria-label="主导航"><a href="../../" >主页</a><a href="../../prompt/" >基础流程</a><a href="../../features/" aria-current="page">特性</a></nav></div></header>
 <main id="top">
 <section class="feature-hero wrap"><div class="breadcrumb"><a href="../../">主页</a><span>/</span><a href="../">特性</a><span>/</span>PD 分离</div><div class="kicker">FEATURE 01 · DISAGGREGATED INFERENCE</div><h1>PD 分离<span>让预填充与解码各司其职。</span></h1><p>沿着 Mooncake Connector V2 的默认 pull 路径，看 P 如何保留 KV，D 如何拉取，以及两端如何确认完成、释放缓存。</p><div class="hero-tags"><span>MooncakeConnectorV2</span><span>Ascend NPU</span><span>源码导读</span></div></section>
 <section id="topology" class="workspace"><div class="wrap"><div class="sectiontop"><div><div class="kicker">PROCESS TOPOLOGY</div><h2>先看 P、D 与代理怎样连接</h2></div></div>
