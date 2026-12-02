@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f8f8f5">
+<title>MTP 多 Token 预测 | 推理图谱</title><meta name="description" content="以 DeepSeek 风格 MTP 理解多 Token 预测：训练目标、隐藏状态与 token 融合、草稿生成、并行验证、拒绝回退和加速条件，附交互演示与固定版本源码。">
+<link rel="stylesheet" href="../../assets/style.css"><link rel="stylesheet" href="../../assets/mtp.css"><script defer src="../../assets/app.js"></script><script defer src="../../assets/mtp.js"></script></head>
+<body class="portal mtp-page"><header><div class="navwrap"><a class="brand" href="../../"><span class="brandicon">◈</span>推理图谱</a><span class="brand-en">Inference Atlas</span><nav aria-label="主导航"><a href="../../">主页</a><a href="../../mechanisms/">推理机制</a><a href="../" aria-current="page">特性专题</a></nav></div></header>
+<main><section class="feature-hero wrap"><div class="breadcrumb"><a href="../../">主页</a><span>/</span><a href="../">特性</a><span>/</span>MTP</div><div class="kicker">MULTI-TOKEN PREDICTION</div><h1>MTP 多 Token 预测<span>先向前试写，再让主模型验证。</span></h1><p>用较轻的预测模块提出多个候选 token，让主模型一次验证一段。读懂 MTP 如何生成草稿，以及投机解码怎样把草稿变成可靠输出。</p><div class="hero-tags"><span>解码加速</span><span>DeepSeek 风格 MTP</span><span>可交互轮次演示</span></div></section>
+<div class="wrap mtp-meta"><strong>源码基线：<a href="https://github.com/vllm-project/vllm/tree/5ddf53fb5287fe15b5d7e70732dfd92f81636e97">vLLM · 5ddf53fb</a> / <a href="https://github.com/vllm-project/vllm-ascend/tree/94f44dbb923a64313a40710ef523dd1a234ba4cc">vLLM Ascend · 94f44dbb</a></strong><span>整理日期：2026-12-02</span><p>范围：以 DeepSeek 风格的顺序 MTP、单请求、标准验证为例；演示使用贪心解码，忽略 EOS 和长度截断。源码沿用本站固定提交，昇腾部分对应 MRV2。不同模型的 MTP 结构与支持组合需分别核对。</p></div>
+<div class="wrap mtp-layout"><aside class="mtp-nav"><div class="kicker">本篇路线</div><a href="#why">为什么需要 MTP</a><a href="#architecture">预测模块怎样工作</a><a href="#verification">草稿怎样变成输出</a><a href="#walkthrough">动手走一轮</a><a href="#runtime">接入 vLLM 与昇腾</a><a href="#tradeoffs">什么时候值得开启</a><a href="../../prompt/#runtime-1">基础执行流程</a></aside><div class="mtp-content">
+<section class="mtp-section" id="why"><div class="kicker">PURPOSE</div><h2>减少串行大模型调用，摊薄每个 token 的成本。</h2><p>普通自回归 Decode 每轮推进一个 token：先跑主模型，再采样，才能确定下一轮输入。低批量且受显存带宽限制时，反复读取模型权重的成本很高。投机解码让较便宜的草稿计算先走几步，再由主模型批量检查。</p>
+<div class="mtp-compare"><article><h3>普通 Decode</h3><div class="mtp-flow">主模型 → token 1<br>主模型 → token 2<br>主模型 → token 3</div><p>三个输出，需要三轮串行主模型计算。</p></article><article><h3>MTP + 投机解码</h3><div class="mtp-flow">MTP 草稿：d₁ → d₂ → d₃<br>主模型：一次验证整段<br>提交：连续接受的前缀 + 一个 token</div><p>一轮可能推进多个 token，收益取决于草稿质量与验证成本。</p></article></div>
+<div class="mtp-callout"><strong>MTP 和投机解码各负责什么？</strong><p>MTP（Multi-Token Prediction）是一类多步预测训练与模型设计；投机解码是“提议 → 验证 → 接受或纠正”的推理算法。这里用 MTP 模块充当草稿模型。训练过 MTP 的主模型也可以独立运行，推理加速需要实际启用草稿与验证流程。</p></div><p class="mtp-source-note">训练与推理用途见 <a href="https://arxiv.org/html/2412.19437v2#S2.SS2">DeepSeek-V3 报告 §2.2</a>；带宽受限场景见 <a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/">vLLM 投机解码文档</a>。</p><nav class="mtp-section-nav" aria-label="为什么需要 MTP章节导航"><a href="../">特性目录</a><a href="#architecture">下一节：预测模块</a></nav></section>
+
+<section class="mtp-section" id="architecture"><div class="kicker">MODEL</div><h2>把隐藏状态与后继 token 融合，再预测下一步。</h2><p>以主模型处理到 xₜ 为起点：它的隐藏状态 hₜ 用于预测 xₜ₊₁。第一个 MTP 模块接收 hₜ 与 xₜ₊₁ 的 embedding，经过归一化、拼接、投影和一个 Transformer block，得到用于预测 xₜ₊₂ 的表示。后续 MTP 步沿同一因果链继续。</p>
+<div class="mtp-model" aria-label="MTP 模块的数据流"><div class="mtp-inputs"><div><b>前一步隐藏状态</b><span>主模型 hₜ / 上一步 MTP 表示</span><em>RMSNorm</em></div><div><b>后继 token 的 embedding</b><span>训练时用真值，推理时用已采样 token</span><em>RMSNorm</em></div></div><div class="mtp-merge">拼接 [H + H] → 线性投影 [H]</div><div class="mtp-block">MTP Transformer block <span>Attention + FFN / MoE</span></div><div class="mtp-output">输出头 → 下一 token 的分布 q <span>隐藏表示与采样 token 继续用于后续草稿步</span></div></div>
+<div class="mtp-compare"><article><h3>训练：增加未来位置的监督</h3><p>主模型学习下一个 token；MTP 的不同深度学习更远位置的真值。DeepSeek-V3 将各深度的交叉熵取平均、乘权重，再加入训练目标。其 embedding 与输出头在设计上与主模型共享。</p></article><article><h3>推理：顺序提出候选</h3><p>未来真值不可见，模块使用已采样 token 继续预测。草稿步仍有依赖关系；“预测多个 token”不代表几个未来位置相互独立，也不代表草稿一定全部接受。</p></article></div>
+<h3>源码对应：两个输入先融合，再进入 MTP block</h3><p><code>enorm</code> 处理 embedding，<code>hnorm</code> 处理上一隐藏状态；<code>eh_proj</code> 把拼接结果压回隐藏维度。</p>
+<figure class="inline-source"><pre><code><span class="ln">119</span>inputs_embeds = self.enorm(inputs_embeds)
+<span class="ln">120</span>previous_hidden_states = self.hnorm(previous_hidden_states)
+<span class="ln">121</span>
+<span class="ln">122</span>hidden_states = self.eh_proj(
+<span class="ln">123</span>    torch.cat([inputs_embeds, previous_hidden_states], dim=-1)
+<span class="ln">124</span>)
+<span class="ln">125</span>
+<span class="ln">126</span>hidden_states, residual = self.mtp_block(
+<span class="ln">127</span>    positions=positions,
+<span class="ln">128</span>    hidden_states=hidden_states,
+<span class="ln">129</span>    residual=None,
+<span class="ln">130</span>)
+<span class="ln">131</span>hidden_states = residual + hidden_states  # pre-final-norm (logits hidden)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/model_executor/models/deepseek_mtp.py#L119-L131" target="_blank" rel="noopener">vllm / vllm/model_executor/models/deepseek_mtp.py · L119–131</a><button type="button" class="copy-location" data-copy-location="vllm/model_executor/models/deepseek_mtp.py:119" aria-label="复制源码位置 vllm/model_executor/models/deepseek_mtp.py:119" title="复制源码位置" data-icon="copy"></button></figcaption></figure>
+<h3>草稿长度不等于 MTP 层数</h3><p>下面的 <code>spec_step_idx % self.num_mtp_layers</code> 按草稿步选择模块。模型可在后续步复用已有 MTP 层；配置生成 K 个草稿不等于模型必须有 K 个独立 MTP 层。增加 K 会增加草稿计算，也可能降低后段接受率。</p>
+<figure class="inline-source"><pre><code><span class="ln">210</span>if inputs_embeds is None:
+<span class="ln">211</span>    inputs_embeds = self.embed_tokens(input_ids)
+<span class="ln">212</span>current_step_idx = spec_step_idx % self.num_mtp_layers
+<span class="ln">213</span>return self.layers[str(self.mtp_start_layer_idx + current_step_idx)](
+<span class="ln">214</span>    input_ids,
+<span class="ln">215</span>    positions,
+<span class="ln">216</span>    previous_hidden_states,
+<span class="ln">217</span>    inputs_embeds,
+<span class="ln">218</span>    current_step_idx,
+<span class="ln">219</span>)</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/model_executor/models/deepseek_mtp.py#L210-L219" target="_blank" rel="noopener">vllm / vllm/model_executor/models/deepseek_mtp.py · L210–219</a><button type="button" class="copy-location" data-copy-location="vllm/model_executor/models/deepseek_mtp.py:210" aria-label="复制源码位置 vllm/model_executor/models/deepseek_mtp.py:210" title="复制源码位置" data-icon="copy"></button></figcaption></figure>
+<p class="mtp-source-note">结构与训练目标：<a href="https://arxiv.org/html/2412.19437v2#S2.SS2">DeepSeek-V3 报告 §2.2，公式 21–25</a>。本图描述该模型家族，不覆盖所有 MTP 变体。</p><nav class="mtp-section-nav" aria-label="预测模块章节导航"><a href="#why">上一节：为什么需要 MTP</a><a href="#verification">下一节：验证原理</a></nav></section>
+
+<section class="mtp-section" id="verification"><div class="kicker">VERIFY & COMMIT</div><h2>主模型并行计算各位置，按顺序接受连续前缀。</h2><p>设已确认上下文为 C，草稿为 d₁、d₂、d₃。主模型在因果掩码下计算 p₁(·|C)、p₂(·|C,d₁)、p₃(·|C,d₁,d₂) 及末尾分布 p₄。候选输入已经给定，因此这些位置可以在一次 forward 中计算；每个位置仍只能看到它之前的上下文。</p>
+<ol class="mtp-rules"><li><strong>生成草稿。</strong>MTP 用主模型提供的表示与已采样 token，顺序提出 K 个候选。</li><li><strong>批量验证。</strong>主模型结合已有 KV，计算候选前缀对应的分布。常见执行布局输入最后一个尚未计算的已采样 token，加上 K 个候选，共 K + 1 个位置。</li><li><strong>提交前缀。</strong>贪心模式比较候选与主模型 argmax。首个不匹配处改用主模型 token，丢弃该处及其后的草稿；若全部匹配，再从末尾分布取一个 bonus token。</li><li><strong>修正状态。</strong>只保留有效前缀对应的逻辑计算进度，后续从纠正 / bonus token 继续。未接受分支的 KV 不能当作有效历史，缓冲区可通过覆盖或调整有效长度处理。</li></ol>
+<div class="mtp-callout"><strong>为什么拒绝一个，后面的也要丢掉？</strong><p>d₃ 的验证分布以 d₂ 为前提。一旦 d₂ 被替换，这个条件就改变了，即使 d₃ 恰好与原来的主模型预测相同，也不能沿用该分支的验证结果。</p></div>
+<details class="mtp-details"><summary>随机采样：怎样保持主模型的输出分布？</summary><p>对于从草稿分布 q 采出的候选 d，标准投机采样以 <code>min(1, p(d) / q(d))</code> 的概率接受。首次拒绝时，从归一化后的 <code>max(p − q, 0)</code> 残差分布补采；全部接受则从末尾主模型分布补采。</p><p>这里的 p、q 都对应同一个有效前缀，并须与实际采样处理保持一致。确定性草稿可视为点质量分布；具体实现可能采用等价路径。标准算法在精确算术下保持目标分布，不意味着相同随机种子一定输出逐字相同的文本；浮点误差也可能影响结果。本页不讨论放宽验证的有损方法。</p><p>算法依据：<a href="https://proceedings.mlr.press/v202/leviathan23a.html">Fast Inference from Transformers via Speculative Decoding</a>；实现保证见 <a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/#lossless-guarantees-of-speculative-decoding">vLLM 标准拒绝采样说明</a>。</p></details><nav class="mtp-section-nav" aria-label="验证原理章节导航"><a href="#architecture">上一节：预测模块</a><a href="#walkthrough">下一节：轮次演示</a></nav></section>
+
+<section class="mtp-section" id="walkthrough"><div class="kicker">TRY A ROUND</div><h2>三个草稿，这一轮能留下几个？</h2><p>固定 K = 3，使用示意 token A / B / C。选择验证结果，再逐步查看草稿、验证和提交。示例只说明算法，没有调用真实模型。</p>
+<div class="mtp-demo"><fieldset><legend>选择贪心验证结果</legend><label><input type="radio" name="mtp-scenario" value="all" checked> 全部接受</label><label><input type="radio" name="mtp-scenario" value="middle"> 第 2 个拒绝</label><label><input type="radio" name="mtp-scenario" value="first"> 第 1 个拒绝</label></fieldset><div class="mtp-demo-toolbar"><strong id="mtp-step-title">准备：已确认上下文 C</strong><div><button type="button" id="mtp-reset">重置</button><button type="button" id="mtp-next">下一步</button></div></div><ol class="mtp-stages"><li data-mtp-stage="0">准备</li><li data-mtp-stage="1">生成草稿</li><li data-mtp-stage="2">主模型验证</li><li data-mtp-stage="3">提交输出</li></ol><div class="mtp-token-row"><b>草稿候选</b><div id="mtp-drafts">等待生成</div></div><div class="mtp-token-row"><b>主模型结果</b><div id="mtp-targets">等待验证</div></div><div class="mtp-token-row mtp-committed"><b>本轮提交</b><div id="mtp-committed">尚未提交</div></div><p id="mtp-note" role="status" aria-live="polite">从同一已确认上下文开始，点击“下一步”生成三个候选。</p><noscript><p>启用 JavaScript 可操作演示。全部接受时提交 A、B、C、D；第 2 个拒绝时提交 A、X；第 1 个拒绝时只提交 X。</p></noscript></div>
+<p>标准单分支流程在不遇到 EOS、停止条件或长度截断时，接受 a 个草稿后，本轮可提交 a + 1 个 token。额外那个是纠正 token 或 bonus token；它的 KV 通常在下一轮输入时才计算。</p><nav class="mtp-section-nav" aria-label="轮次演示章节导航"><a href="#verification">上一节：验证原理</a><a href="#runtime">下一节：运行时接入</a></nav></section>
+
+<section class="mtp-section" id="runtime"><div class="kicker">IMPLEMENTATION</div><h2>预测模块负责提议，Runner 与 Scheduler 推进请求。</h2><div class="mtp-runtime"><article><b>Scheduler · CPU</b><p>安排 token 预算与 KV 位置，携带草稿，按验证结果修正请求进度。</p></article><article><b>Model Runner · 设备执行</b><p>组织主模型验证、拒绝采样和 MTP 草稿循环，回传输出与计数。</p></article><article><b>MTP · 模型模块</b><p>消费 token 与隐藏状态，计算候选分布；它不是另一套 HTTP 服务。</p></article></div><p class="mtp-flow">请求调度 → Worker / Runner → 主模型验证 → 采样结果<br>Runner → MTP 草稿 → 后续验证轮；结果回到 Scheduler 更新进度</p><p>这是稳态轮次的逻辑关系，初始化会先建立主模型表示与起始 token。异步执行的主机 / 设备重叠请结合<a href="../../mechanisms/async-scheduling/">异步调度专题</a>阅读。</p>
+<h3>调度：草稿也占用本轮预算</h3><p>调度器将草稿裁剪到本轮可安排的数量，再写入 <code>scheduled_spec_decode_tokens</code>。因此配置的 K 是目标草稿长度，并非每一轮都能验证 K 个。</p><figure class="inline-source"><pre><code><span class="ln">1030</span>if num_scheduled_spec_tokens &gt; 0:
+<span class="ln">1031</span>    spec_token_ids = request.spec_token_ids
+<span class="ln">1032</span>    if len(spec_token_ids) &gt; num_scheduled_spec_tokens:
+<span class="ln">1033</span>        spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
+<span class="ln">1034</span>    scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
+<span class="ln">1035</span>
+<span class="ln">1036</span># New spec tokens will be set in `update_draft_token_ids` before the
+<span class="ln">1037</span># next step when applicable.
+<span class="ln">1038</span>request.spec_token_ids = []</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L1030-L1038" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L1030–1038</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:1030" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:1030" title="复制源码位置" data-icon="copy"></button></figcaption></figure>
+<h3>回收结果：拒绝数量要从计算进度中扣回</h3><p>本例标准路径中，输出包括已接受的草稿与一个新采样 token。调度器据此计算接受 / 拒绝数量，并回退 <code>num_computed_tokens</code>；异步占位也同步修正。这段修改的是逻辑进度，不意味着立刻把所有相关 KV block 物理释放。</p><figure class="inline-source"><pre><code><span class="ln">2511</span>num_sampled = self.num_sampled_tokens_per_step
+<span class="ln">2512</span>num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+<span class="ln">2513</span>num_rejected = len(scheduled_spec_token_ids) - num_accepted
+<span class="ln">2514</span># Rejections roll back num_computed_tokens (and, under async
+<span class="ln">2515</span># scheduling, num_output_placeholders, which covers the spec
+<span class="ln">2516</span># tokens). A stale rejection count predates the preemption
+<span class="ln">2517</span># rollback and must not apply.
+<span class="ln">2518</span>if not output_is_stale:
+<span class="ln">2519</span>    if request.num_computed_tokens &gt; 0:
+<span class="ln">2520</span>        request.num_computed_tokens -= num_rejected
+<span class="ln">2521</span>    if request.num_output_placeholders &gt; 0:
+<span class="ln">2522</span>        request.num_output_placeholders -= num_rejected</code></pre><figcaption><a href="https://github.com/vllm-project/vllm/blob/5ddf53fb5287fe15b5d7e70732dfd92f81636e97/vllm/v1/core/sched/scheduler.py#L2511-L2522" target="_blank" rel="noopener">vllm / vllm/v1/core/sched/scheduler.py · L2511–2522</a><button type="button" class="copy-location" data-copy-location="vllm/v1/core/sched/scheduler.py:2511" aria-label="复制源码位置 vllm/v1/core/sched/scheduler.py:2511" title="复制源码位置" data-icon="copy"></button></figcaption></figure>
+<h3>昇腾 MRV2：复用算法，适配 NPU 草稿执行</h3><p>固定版本的 <code>AscendMTPSpeculator</code> 同时继承昇腾的草稿循环与上游 <code>MTPSpeculator</code>。NPU 执行和 MLA 处理由相应基类承接；MTP 的提议与验证原理不因设备改变。</p><figure class="inline-source"><pre><code><span class="ln">20</span>from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+<span class="ln">21</span>
+<span class="ln">22</span>from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
+<span class="ln">23</span>
+<span class="ln">24</span>
+<span class="ln">25</span>class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
+<span class="ln">26</span>    &quot;&quot;&quot;Ascend MTP speculator (MLA draft). All MLA handling is in the base
+<span class="ln">27</span>    (AscendTargetDependentARSpeculator)&quot;&quot;&quot;
+<span class="ln">28</span>
+<span class="ln">29</span>    pass</code></pre><figcaption><a href="https://github.com/vllm-project/vllm-ascend/blob/94f44dbb923a64313a40710ef523dd1a234ba4cc/vllm_ascend/worker/v2/spec_decode/mtp/speculator.py#L20-L29" target="_blank" rel="noopener">vllm-ascend / vllm_ascend/worker/v2/spec_decode/mtp/speculator.py · L20–29</a><button type="button" class="copy-location" data-copy-location="vllm_ascend/worker/v2/spec_decode/mtp/speculator.py:20" aria-label="复制源码位置 vllm_ascend/worker/v2/spec_decode/mtp/speculator.py:20" title="复制源码位置" data-icon="copy"></button></figcaption></figure>
+<p class="mtp-source-note">节选来自 Apache-2.0 上游项目，版权归各项目贡献者；<a href="../../THIRD_PARTY_LICENSE.txt">许可证与来源声明</a>。复制按钮提供对应文件位置。</p><nav class="mtp-section-nav" aria-label="运行时接入章节导航"><a href="#walkthrough">上一节：轮次演示</a><a href="#tradeoffs">下一节：适用条件</a></nav></section>
+
+<section class="mtp-section" id="tradeoffs"><div class="kicker">COST & BENEFIT</div><h2>接受得够多，额外计算才划算。</h2><div class="mtp-compare"><article><h3>配置前提</h3><p>模型权重须包含兼容的 MTP 模块，运行版本和设备后端须支持该模型与执行组合。只给普通模型设置 <code>method: "mtp"</code> 不会自动产生预测模块。</p><p>概念配置：<code>{"method":"mtp","num_speculative_tokens":3}</code>。这里的 3 是示例值，不是默认值或性能建议。实际入口参见<a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/">版本对应文档</a>。</p></article><article><h3>额外代价</h3><p>MTP 权重、草稿计算、额外 KV / 中间张量、较长的验证输入，以及接受结果处理都需要资源。高负载、低接受率或草稿成本过高时，可能没有收益甚至变慢。</p><p>草稿预算裁剪与拒绝进度回退见上一节源码；MTP 的计算本身见预测模块中的 <code>mtp_block</code>。</p></article></div>
+<div class="mtp-equation"><strong>估算每 token 成本</strong><code>普通：T_decode</code><code>MTP：(T_draft(K) + T_verify(K + 1) + T_extra) / E[a + 1]</code><p>在相同请求 / 批量条件下比较。T_extra 表示调度、采样和状态处理等开销；此式用于理解成本，不是硬件实测。一次验证多个位置的时间不等于普通一次 Decode。</p></div>
+<p>评估时同时记录接受长度、每 token 延迟（TPOT）、吞吐、并发量和显存占用，并固定模型、提示词分布、采样参数、输入 / 输出长度与硬件条件。不要把“最多输出 K + 1 个 token”直接写成“K + 1 倍加速”。本页未在 GPU / NPU 上做性能测量。</p><div class="mtp-callout"><strong>与 PD、AFD 的区别</strong><p>PD 改变请求阶段的部署位置，AFD 拆开层内计算，MTP 改变一轮 Decode 的推进方式。它们属于不同维度；具体组合是否可用仍取决于实现与版本。</p></div><div class="mtp-end"><a href="../">返回特性目录</a><a href="../pd/">阅读 PD 分离</a><a href="../afd/">阅读 AFD 分离</a></div><nav class="mtp-section-nav" aria-label="适用条件章节导航"><a href="#runtime">上一节：运行时接入</a><a href="#why">回到开头</a></nav></section>
+</div></div></main><footer><div class="wrap"><a class="brand" href="../../">推理图谱</a><span>yFeng-dev · vLLM × Ascend</span></div></footer><div id="copy-status" class="sr-only" aria-live="polite"></div></body></html>

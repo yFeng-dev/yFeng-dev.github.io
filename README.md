@@ -9,6 +9,7 @@
 - `/features/`：特性目录。
 - `/features/pd/`：PD 分离、MooncakeConnectorV2、调度与执行器差异，以及 D 侧 RecomputeScheduler 的 KV 卸载与回 P 重算。
 - `/features/afd/`：AFD 基础，Attention / FFN 职责、层级往返与三个仓库的配合。
+- `/features/mtp/`：MTP 多 Token 预测，包含 DeepSeek 风格结构、训练与推理区别、草稿验证交互、拒绝回退与性能条件。页面为静态 HTML，样式和演示位于 `assets/mtp.css`、`assets/mtp.js`，源码节选沿用本站两仓固定提交。
 - KV Cache 池化目前为待补充专题。
 
 纯静态 HTML / CSS / JavaScript，无构建依赖。GitHub Pages 从 `main` 根目录发布。
