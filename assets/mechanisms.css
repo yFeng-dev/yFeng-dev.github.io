@@ -4,3 +4,5 @@
 @media(max-width:680px){.mechanism-cards,.timeline-pair,.round-summary{grid-template-columns:1fr}.mechanism-flow{flex-direction:column;align-items:stretch}.mechanism-flow>b{text-align:center}.mechanism-flow>span{padding:14px}.mechanism-pagination a{flex:1;min-width:130px}.mechanisms-page .feature-hero h1{font-size:36px}.mechanism-card{padding:25px}.mechanism-section .inline-source figcaption{padding:12px}.mechanism-section{scroll-margin-top:80px}.mechanisms-page header .brand{font-size:18px}.mechanisms-page header nav{gap:10px}.mechanisms-page header nav a{font-size:14px}}
 
 .pd-recompute-body{max-width:950px;margin-inline:auto;padding-top:28px}.pd-recompute-body .inline-source pre{max-height:390px}.pd-recompute-body .copy-location{min-width:38px;flex-shrink:0}#pd-recompute{scroll-margin-top:30px}
+
+.mechanism-section .schedule-table-prose{white-space:normal;min-width:600px;table-layout:fixed}.schedule-table-prose th,.schedule-table-prose td{vertical-align:top;overflow-wrap:anywhere;line-height:1.75}
